@@ -60,3 +60,14 @@ pub fn remove_from_pid2process(pid: usize) {
         panic!("cannot find pid {} in pid2task!", pid);
     }
 }
+
+/// Snapshot of every live process: (pid, is_zombie, thread_count).
+pub fn list_processes() -> alloc::vec::Vec<(usize, bool, usize)> {
+    let map = PID2PCB.exclusive_access();
+    let mut out = alloc::vec::Vec::with_capacity(map.len());
+    for (pid, pcb) in map.iter() {
+        let inner = pcb.inner_exclusive_access();
+        out.push((*pid, inner.is_zombie, inner.tasks.len()));
+    }
+    out
+}

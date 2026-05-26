@@ -1,13 +1,14 @@
 use crate::fs::{OpenFlags, open_file};
-use crate::mm::{translated_ref, translated_refmut, translated_str};
+use crate::mm::{UserBuffer, translated_byte_buffer, translated_ref, translated_refmut, translated_str};
 use crate::task::{
     SignalFlags, current_process, current_task, current_user_token, exit_current_and_run_next,
-    pid2process, suspend_current_and_run_next,
+    list_processes, pid2process, suspend_current_and_run_next,
 };
 use crate::timer::get_time_ms;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 pub fn sys_exit(exit_code: i32) -> ! {
     exit_current_and_run_next(exit_code);
@@ -101,6 +102,34 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
         -2
     }
     // ---- release current PCB automatically
+}
+
+/// Snapshot all live processes into the user buffer. Each line:
+///   `pid=<n> state=<running|zombie> threads=<n>`
+/// Returns bytes written, or -1 if the buffer is too small.
+pub fn sys_list_process(buf: *mut u8, len: usize) -> isize {
+    let mut s = String::new();
+    for (i, (pid, is_zombie, threads)) in list_processes().into_iter().enumerate() {
+        if i > 0 {
+            s.push('\n');
+        }
+        let state = if is_zombie { "zombie" } else { "running" };
+        // String impls fmt::Write, so write! never fails here.
+        let _ = write!(s, "pid={} state={} threads={}", pid, state, threads);
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() > len {
+        return -1;
+    }
+    let token = current_user_token();
+    let mut ub = UserBuffer::new(translated_byte_buffer(token, buf, bytes.len()));
+    let mut written = 0;
+    for slice in ub.buffers.iter_mut() {
+        let take = slice.len().min(bytes.len() - written);
+        slice[..take].copy_from_slice(&bytes[written..written + take]);
+        written += take;
+    }
+    written as isize
 }
 
 pub fn sys_kill(pid: usize, signal: u32) -> isize {

@@ -1,6 +1,7 @@
-use crate::fs::{OpenFlags, make_pipe, open_file};
+use crate::fs::{OpenFlags, ROOT_INODE, make_pipe, open_file};
 use crate::mm::{UserBuffer, translated_byte_buffer, translated_refmut, translated_str};
 use crate::task::{current_process, current_user_token};
+use alloc::string::String;
 use alloc::sync::Arc;
 
 pub fn sys_write(fd: usize, buf: *const u8, len: usize) -> isize {
@@ -82,6 +83,33 @@ pub fn sys_pipe(pipe: *mut usize) -> isize {
     *translated_refmut(token, pipe) = read_fd;
     *translated_refmut(token, unsafe { pipe.add(1) }) = write_fd;
     0
+}
+
+/// Write a `\n`-separated list of root-directory entries into the user buffer.
+/// Returns the number of bytes written on success, or -1 if the buffer is
+/// too small to hold the full listing.
+pub fn sys_list_dir(buf: *mut u8, len: usize) -> isize {
+    let entries = ROOT_INODE.ls();
+    let mut s = String::new();
+    for (i, name) in entries.iter().enumerate() {
+        if i > 0 {
+            s.push('\n');
+        }
+        s.push_str(name);
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() > len {
+        return -1;
+    }
+    let token = current_user_token();
+    let mut ub = UserBuffer::new(translated_byte_buffer(token, buf, bytes.len()));
+    let mut written = 0;
+    for slice in ub.buffers.iter_mut() {
+        let take = slice.len().min(bytes.len() - written);
+        slice[..take].copy_from_slice(&bytes[written..written + take]);
+        written += take;
+    }
+    written as isize
 }
 
 pub fn sys_dup(fd: usize) -> isize {

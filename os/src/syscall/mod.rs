@@ -32,6 +32,9 @@ const SYSCALL_FRAMEBUFFER: usize = 2000;
 const SYSCALL_FRAMEBUFFER_FLUSH: usize = 2001;
 const SYSCALL_EVENT_GET: usize = 3000;
 const SYSCALL_KEY_PRESSED: usize = 3001;
+// Agent-OS / shell-tool extensions
+const SYSCALL_LIST_DIR: usize = 4000;
+const SYSCALL_LIST_PROCESS: usize = 4001;
 
 mod fs;
 mod gui;
@@ -85,6 +88,8 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
         SYSCALL_FRAMEBUFFER_FLUSH => sys_framebuffer_flush(),
         SYSCALL_EVENT_GET => sys_event_get(),
         SYSCALL_KEY_PRESSED => sys_key_pressed(),
+        SYSCALL_LIST_DIR => sys_list_dir(args[0] as *mut u8, args[1]),
+        SYSCALL_LIST_PROCESS => sys_list_process(args[0] as *mut u8, args[1]),
         _ => panic!("Unsupported syscall_id: {}", syscall_id),
     }
 }
