@@ -28,3 +28,9 @@ pub fn read(fd: usize, buf: &mut [u8]) -> isize {
 pub fn write(fd: usize, buf: &[u8]) -> isize {
     sys_write(fd, buf)
 }
+pub fn list_dir(buf: &mut [u8]) -> isize {
+    sys_list_dir(buf)
+}
+pub fn list_process(buf: &mut [u8]) -> isize {
+    sys_list_process(buf)
+}
