@@ -13,6 +13,7 @@ pub struct Socket {
     pub buffers: VecDeque<Vec<u8>>, // datas
     pub seq: u32,
     pub ack: u32,
+    pub synacked: bool, // client-side: true once SYN-ACK has been received
 }
 
 lazy_static! {
@@ -81,6 +82,7 @@ pub fn add_socket(raddr: IPv4, lport: u16, rport: u16) -> Option<usize> {
         buffers: VecDeque::new(),
         seq: 0,
         ack: 0,
+        synacked: false,
     };
 
     if index == usize::MAX {
@@ -111,6 +113,23 @@ pub fn push_data(index: usize, data: Vec<u8>) {
         .unwrap()
         .buffers
         .push_back(data);
+}
+
+pub fn mark_synacked(index: usize, seq: u32, ack: u32) {
+    let mut socket_table = SOCKET_TABLE.exclusive_access();
+    if let Some(Some(sock)) = socket_table.get_mut(index) {
+        sock.seq = seq;
+        sock.ack = ack;
+        sock.synacked = true;
+    }
+}
+
+pub fn is_synacked(index: usize) -> bool {
+    let socket_table = SOCKET_TABLE.exclusive_access();
+    socket_table
+        .get(index)
+        .and_then(|s| s.as_ref())
+        .map_or(false, |s| s.synacked)
 }
 
 pub fn pop_data(index: usize) -> Option<Vec<u8>> {

@@ -60,6 +60,7 @@ pub fn rust_main() -> ! {
     logging::init();
     mm::init();
     UART.init();
+    info!("システン");
     info!("KERN: init gpu");
     let _gpu = GPU_DEVICE.clone();
     info!("KERN: init keyboard");

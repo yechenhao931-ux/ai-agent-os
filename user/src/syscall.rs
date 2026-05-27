@@ -2,6 +2,7 @@ const SYSCALL_DUP: usize = 24;
 const SYSCALL_CONNECT: usize = 29;
 const SYSCALL_LISTEN: usize = 30;
 const SYSCALL_ACCEPT: usize = 31;
+const SYSCALL_CONNECT_TCP: usize = 32;
 const SYSCALL_OPEN: usize = 56;
 const SYSCALL_CLOSE: usize = 57;
 const SYSCALL_PIPE: usize = 59;
@@ -57,6 +58,13 @@ pub fn sys_dup(fd: usize) -> isize {
 pub fn sys_connect(dest: u32, sport: u16, dport: u16) -> isize {
     syscall(
         SYSCALL_CONNECT,
+        [dest as usize, sport as usize, dport as usize],
+    )
+}
+
+pub fn sys_connect_tcp(dest: u32, sport: u16, dport: u16) -> isize {
+    syscall(
+        SYSCALL_CONNECT_TCP,
         [dest as usize, sport as usize, dport as usize],
     )
 }

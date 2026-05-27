@@ -37,6 +37,19 @@ impl TCP {
             socket_index: index,
         }
     }
+
+    /// Wrap an already-registered socket (used by outbound connect, where the
+    /// socket entry exists before the handshake completes).
+    pub fn from_existing(target: IPv4, sport: u16, dport: u16, socket_index: usize) -> Self {
+        Self {
+            target,
+            sport,
+            dport,
+            seq: 0,
+            ack: 0,
+            socket_index,
+        }
+    }
 }
 
 impl File for TCP {

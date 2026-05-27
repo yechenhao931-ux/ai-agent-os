@@ -10,13 +10,13 @@ use lose_net_stack::{LoseStack, MacAddress, TcpFlags, results::Packet};
 
 use crate::{
     drivers::NET_DEVICE,
-    net::socket::{get_socket, push_data},
+    net::socket::{get_socket, mark_synacked, push_data},
     sync::UPIntrFreeCell,
 };
 
 use self::{port_table::check_accept, socket::set_s_a_by_index};
 
-pub struct NetStack(UPIntrFreeCell<LoseStack>);
+pub struct NetStack(pub UPIntrFreeCell<LoseStack>);
 
 impl NetStack {
     pub fn new() -> Self {
@@ -30,7 +30,7 @@ impl NetStack {
 }
 
 lazy_static::lazy_static! {
-    static ref LOSE_NET_STACK: Arc<NetStack> = Arc::new(NetStack::new());
+    pub static ref LOSE_NET_STACK: Arc<NetStack> = Arc::new(NetStack::new());
 }
 
 pub fn net_interrupt_handler() {
@@ -73,7 +73,19 @@ pub fn net_interrupt_handler() {
             let flags = tcp_packet.flags;
 
             if flags.contains(TcpFlags::S) {
-                // if it has a port to accept, then response the request
+                if flags.contains(TcpFlags::A) {
+                    // SYN-ACK: completion of an outbound connect().
+                    // Find our pre-registered client socket and finish the
+                    // handshake by sending a bare ACK.
+                    if let Some(socket_index) = get_socket(target, lport, rport) {
+                        mark_synacked(socket_index, tcp_packet.seq, tcp_packet.ack);
+                        let mut ack_pkt = tcp_packet.ack();
+                        ack_pkt.flags = TcpFlags::A;
+                        NET_DEVICE.transmit(&ack_pkt.build_data());
+                    }
+                    return;
+                }
+                // Plain SYN: incoming connection request to a listening port.
                 if check_accept(lport, &tcp_packet).is_some() {
                     let mut reply_packet = tcp_packet.ack();
                     reply_packet.flags = TcpFlags::S | TcpFlags::A;

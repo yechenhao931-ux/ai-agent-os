@@ -4,6 +4,10 @@ pub fn connect(ip: u32, sport: u16, dport: u16) -> isize {
     sys_connect(ip, sport, dport)
 }
 
+pub fn connect_tcp(ip: u32, sport: u16, dport: u16) -> isize {
+    sys_connect_tcp(ip, sport, dport)
+}
+
 pub fn listen(sport: u16) -> isize {
     sys_listen(sport)
 }
