@@ -30,3 +30,27 @@ macro_rules! println {
         $crate::console::print(format_args!(concat!($fmt, "\n") $(, $($arg)+)?))
     }
 }
+
+#[macro_export]
+macro_rules! errorln {
+    ($fmt: literal $(, $($arg: tt)+)?) => {
+        $crate::console::print(
+            format_args!(
+                concat!("\x1b[31m[ERROR] ", $fmt, "\x1b[0m\n")
+                $(, $($arg)+)?
+            )
+        )
+    }
+}
+
+#[macro_export]
+macro_rules! logln {
+    ($fmt: literal $(, $($arg: tt)+)?) => {
+        $crate::console::print(
+            format_args!(
+                concat!("\x1b[34m[LOG] ", $fmt, "\x1b[0m\n")
+                $(, $($arg)+)?
+            )
+        )
+    }
+}
