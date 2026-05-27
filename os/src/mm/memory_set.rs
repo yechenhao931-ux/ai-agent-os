@@ -2,7 +2,7 @@ use super::{FrameTracker, frame_alloc};
 use super::{PTEFlags, PageTable, PageTableEntry};
 use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use super::{StepByOne, VPNRange};
-use crate::config::{MEMORY_END, MMIO, PAGE_SIZE, TRAMPOLINE};
+use crate::config::{MEMORY_END, MMIO, PAGE_SIZE, TRAMPOLINE, USER_HEAP_SIZE};
 use crate::sync::UPIntrFreeCell;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -69,6 +69,24 @@ impl MemorySet {
         {
             area.unmap(&mut self.page_table);
             self.areas.remove(idx);
+        }
+    }
+    pub fn append_to_area(&mut self, start_vpn: VirtPageNum, new_end: VirtAddr) {
+        if let Some(area) = self
+            .areas
+            .iter_mut()
+            .find(|area| area.vpn_range.get_start() == start_vpn)
+        {
+            area.append_to(&mut self.page_table, new_end);
+        }
+    }
+    pub fn shrink_to_area(&mut self, start_vpn: VirtPageNum, new_end: VirtAddr) {
+        if let Some(area) = self
+            .areas
+            .iter_mut()
+            .find(|area| area.vpn_range.get_start() == start_vpn)
+        {
+            area.shrink_to(&mut self.page_table, new_end);
         }
     }
     /// Add a new MapArea into this MemorySet.
@@ -168,7 +186,7 @@ impl MemorySet {
     }
     /// Include sections in elf and trampoline,
     /// also returns user_sp_base and entry point.
-    pub fn from_elf(elf_data: &[u8]) -> (Self, usize, usize) {
+    pub fn from_elf(elf_data: &[u8]) -> (Self, usize, usize, usize, usize) {
         let mut memory_set = Self::new_bare();
         // map trampoline
         memory_set.map_trampoline();
@@ -204,10 +222,22 @@ impl MemorySet {
             }
         }
         let max_end_va: VirtAddr = max_end_vpn.into();
-        let mut user_stack_base: usize = max_end_va.into();
-        user_stack_base += PAGE_SIZE;
+        let heap_bottom: usize = usize::from(max_end_va) + PAGE_SIZE;
+        let heap_top: usize = heap_bottom + USER_HEAP_SIZE;
+        let user_stack_base: usize = heap_top + PAGE_SIZE;
+        memory_set.push(
+            MapArea::new(
+                heap_bottom.into(),
+                heap_bottom.into(),
+                MapType::Framed,
+                MapPermission::R | MapPermission::W | MapPermission::U,
+            ),
+            None,
+        );
         (
             memory_set,
+            heap_bottom,
+            heap_top,
             user_stack_base,
             elf.header.pt2.entry_point() as usize,
         )
@@ -313,6 +343,22 @@ impl MapArea {
         for vpn in self.vpn_range {
             self.unmap_one(page_table, vpn);
         }
+    }
+    pub fn append_to(&mut self, page_table: &mut PageTable, new_end: VirtAddr) {
+        let old_end_vpn = self.vpn_range.get_end();
+        let new_end_vpn = new_end.ceil();
+        for vpn in VPNRange::new(old_end_vpn, new_end_vpn) {
+            self.map_one(page_table, vpn);
+        }
+        self.vpn_range = VPNRange::new(self.vpn_range.get_start(), new_end_vpn);
+    }
+    pub fn shrink_to(&mut self, page_table: &mut PageTable, new_end: VirtAddr) {
+        let old_end_vpn = self.vpn_range.get_end();
+        let new_end_vpn = new_end.ceil();
+        for vpn in VPNRange::new(new_end_vpn, old_end_vpn) {
+            self.unmap_one(page_table, vpn);
+        }
+        self.vpn_range = VPNRange::new(self.vpn_range.get_start(), new_end_vpn);
     }
     /// data: start-aligned but maybe with shorter length
     /// assume that all frames were cleared before

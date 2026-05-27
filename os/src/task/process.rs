@@ -4,7 +4,7 @@ use super::manager::insert_into_pid2process;
 use super::{PidHandle, pid_alloc};
 use super::{SignalFlags, add_task};
 use crate::fs::{File, Stdin, Stdout};
-use crate::mm::{KERNEL_SPACE, MemorySet, translated_refmut};
+use crate::mm::{KERNEL_SPACE, MemorySet, VirtAddr, translated_refmut};
 use crate::sync::{Condvar, Mutex, Semaphore, UPIntrFreeCell, UPIntrRefMut};
 use crate::trap::{TrapContext, trap_handler};
 use alloc::string::String;
@@ -27,6 +27,9 @@ pub struct ProcessControlBlockInner {
     pub exit_code: i32,
     pub fd_table: Vec<Option<Arc<dyn File + Send + Sync>>>,
     pub signals: SignalFlags,
+    pub heap_bottom: usize,
+    pub program_brk: usize,
+    pub heap_top: usize,
     pub tasks: Vec<Option<Arc<TaskControlBlock>>>,
     pub task_res_allocator: RecycleAllocator,
     pub mutex_list: Vec<Option<Arc<dyn Mutex>>>,
@@ -64,6 +67,48 @@ impl ProcessControlBlockInner {
     pub fn get_task(&self, tid: usize) -> Arc<TaskControlBlock> {
         self.tasks[tid].as_ref().unwrap().clone()
     }
+
+    pub fn change_program_brk(&mut self, increment: isize) -> Option<usize> {
+        let old_brk = self.program_brk;
+        logln!("heap_bottom:{:08x} inc:{:08x}",old_brk,increment);
+        let new_brk = if increment >= 0 {
+            old_brk.checked_add(increment as usize)?
+        } else {
+            old_brk.checked_sub(increment.checked_neg()? as usize)?
+        };
+        if new_brk < self.heap_bottom || new_brk > self.heap_top {
+            return None;
+        }
+        let heap_start_vpn = VirtAddr::from(self.heap_bottom).floor();
+        let old_end_vpn = VirtAddr::from(old_brk).ceil();
+        let new_end_vpn = VirtAddr::from(new_brk).ceil();
+        if new_end_vpn > old_end_vpn {
+            self.memory_set
+                .append_to_area(heap_start_vpn, VirtAddr::from(new_brk));
+        } else if new_end_vpn < old_end_vpn {
+            self.memory_set
+                .shrink_to_area(heap_start_vpn, VirtAddr::from(new_brk));
+        }
+        self.program_brk = new_brk;
+        Some(old_brk)
+    }
+
+    pub fn del_program_brk(&mut self){
+        let old_brk = self.program_brk;
+        let new_brk = self.heap_bottom;
+        logln!("del heap heap_bottom {:08x} {:08x}",old_brk,new_brk);
+
+        let heap_start_vpn = VirtAddr::from(self.heap_bottom).floor();
+        let old_end_vpn = VirtAddr::from(old_brk).ceil();
+        let new_end_vpn = VirtAddr::from(new_brk).ceil();
+        if new_end_vpn > old_end_vpn {
+            panic!("heap_bottom exceeded program_brk");
+        }else if new_end_vpn < old_end_vpn{
+            self.memory_set
+                .shrink_to_area(heap_start_vpn, VirtAddr::from(new_brk));
+        }
+        self.program_brk = new_brk;
+    }
 }
 
 impl ProcessControlBlock {
@@ -73,7 +118,8 @@ impl ProcessControlBlock {
 
     pub fn new(elf_data: &[u8]) -> Arc<Self> {
         // memory_set with elf program headers/trampoline/trap context/user stack
-        let (memory_set, ustack_base, entry_point) = MemorySet::from_elf(elf_data);
+        let (memory_set, heap_bottom, heap_top, ustack_base, entry_point) =
+            MemorySet::from_elf(elf_data);
         // allocate a pid
         let pid_handle = pid_alloc();
         let process = Arc::new(Self {
@@ -94,6 +140,9 @@ impl ProcessControlBlock {
                         Some(Arc::new(Stdout)),
                     ],
                     signals: SignalFlags::empty(),
+                    heap_bottom,
+                    program_brk: heap_bottom,
+                    heap_top,
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
                     mutex_list: Vec::new(),
@@ -135,10 +184,17 @@ impl ProcessControlBlock {
     pub fn exec(self: &Arc<Self>, elf_data: &[u8], args: Vec<String>) {
         assert_eq!(self.inner_exclusive_access().thread_count(), 1);
         // memory_set with elf program headers/trampoline/trap context/user stack
-        let (memory_set, ustack_base, entry_point) = MemorySet::from_elf(elf_data);
+        let (memory_set, heap_bottom, heap_top, ustack_base, entry_point) =
+            MemorySet::from_elf(elf_data);
         let new_token = memory_set.token();
         // substitute memory_set
-        self.inner_exclusive_access().memory_set = memory_set;
+        {
+            let mut inner = self.inner_exclusive_access();
+            inner.memory_set = memory_set;
+            inner.heap_bottom = heap_bottom;
+            inner.program_brk = heap_bottom;
+            inner.heap_top = heap_top;
+        }
         // then we alloc user resource for main thread again
         // since memory_set has been changed
         let task = self.inner_exclusive_access().get_task(0);
@@ -213,6 +269,9 @@ impl ProcessControlBlock {
                     exit_code: 0,
                     fd_table: new_fd_table,
                     signals: SignalFlags::empty(),
+                    heap_bottom: parent.heap_bottom,
+                    program_brk: parent.program_brk,
+                    heap_top: parent.heap_top,
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
                     mutex_list: Vec::new(),

@@ -28,6 +28,12 @@ pub fn sys_getpid() -> isize {
     current_task().unwrap().process.upgrade().unwrap().getpid() as isize
 }
 
+pub fn sys_sbrk(increment: isize) -> isize {
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    inner.change_program_brk(increment).map_or(-1, |brk| brk as isize)
+}
+
 pub fn sys_fork() -> isize {
     let current_process = current_process();
     let new_process = current_process.fork();

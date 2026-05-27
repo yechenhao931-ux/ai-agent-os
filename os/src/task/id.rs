@@ -1,6 +1,6 @@
 use super::ProcessControlBlock;
 use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
-use crate::mm::{KERNEL_SPACE, MapPermission, PhysPageNum, VirtAddr};
+use crate::mm::{KERNEL_SPACE, MapPermission, PhysPageNum, VirtAddr, VirtPageNum, };
 use crate::sync::UPIntrFreeCell;
 use alloc::{
     sync::{Arc, Weak},
@@ -177,6 +177,8 @@ impl TaskUserRes {
         process_inner
             .memory_set
             .remove_area_with_start_vpn(trap_cx_bottom_va.into());
+
+        process_inner.del_program_brk();
     }
 
     #[allow(unused)]

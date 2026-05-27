@@ -12,6 +12,9 @@ pub fn get_time() -> isize {
 pub fn getpid() -> isize {
     sys_getpid()
 }
+pub fn sbrk(increment: isize) -> isize {
+    sys_sbrk(increment)
+}
 pub fn fork() -> isize {
     sys_fork()
 }
