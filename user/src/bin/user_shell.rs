@@ -16,7 +16,7 @@ const LINE_START: &str = ">> ";
 use alloc::string::String;
 use alloc::vec::Vec;
 use user_lib::console::getchar;
-use user_lib::{OpenFlags, close, dup, exec, fork, open, pipe, waitpid};
+use user_lib::{OpenFlags, close, dup, exec, fork, open, pipe, waitpid, write};
 
 #[derive(Debug)]
 struct ProcessArguments {
@@ -77,7 +77,10 @@ impl ProcessArguments {
 #[unsafe(no_mangle)]
 pub fn main() -> i32 {
     println!("Rust user shell");
-    let mut line: String = String::new();
+    // Raw bytes so UTF-8 (e.g. CJK input) survives intact. We only decode
+    // to a String on Enter, when the buffer is guaranteed to be at a char
+    // boundary.
+    let mut line: Vec<u8> = Vec::new();
     print!("{}", LINE_START);
     loop {
         let c = getchar();
@@ -85,7 +88,16 @@ pub fn main() -> i32 {
             LF | CR => {
                 println!("");
                 if !line.is_empty() {
-                    let splited: Vec<_> = line.as_str().split('|').collect();
+                    let cmd = match core::str::from_utf8(&line) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            println!("Invalid UTF-8 in command line, ignored");
+                            line.clear();
+                            print!("{}", LINE_START);
+                            continue;
+                        }
+                    };
+                    let splited: Vec<_> = cmd.split('|').collect();
                     let process_arguments_list: Vec<_> = splited
                         .iter()
                         .map(|&cmd| ProcessArguments::new(cmd))
@@ -198,17 +210,34 @@ pub fn main() -> i32 {
                 print!("{}", LINE_START);
             }
             BS | DL => {
-                if !line.is_empty() {
-                    print!("{}", BS as char);
-                    print!(" ");
-                    print!("{}", BS as char);
-                    line.pop();
+                if let Some(removed) = pop_last_char(&mut line) {
+                    // CJK / wide chars render in two cells; erase that many.
+                    let cells = if removed >= 2 { 2 } else { 1 };
+                    for _ in 0..cells {
+                        let _ = write(1, &[BS, b' ', BS]);
+                    }
                 }
             }
             _ => {
-                print!("{}", c as char);
-                line.push(c as char);
+                let _ = write(1, &[c]);
+                line.push(c);
             }
         }
     }
+}
+
+/// Pop the trailing UTF-8 character (1..=4 bytes) from `buf`.
+/// Returns the number of bytes removed, or None if buf was empty.
+fn pop_last_char(buf: &mut Vec<u8>) -> Option<usize> {
+    if buf.is_empty() {
+        return None;
+    }
+    // Walk back to the last UTF-8 starter byte (top bits != 10).
+    let mut start = buf.len() - 1;
+    while start > 0 && (buf[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+    }
+    let n = buf.len() - start;
+    buf.truncate(start);
+    Some(n)
 }

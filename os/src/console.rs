@@ -6,8 +6,10 @@ struct Stdout;
 
 impl Write for Stdout {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for c in s.chars() {
-            UART.write(c as u8);
+        // Write UTF-8 bytes verbatim so multi-byte chars (e.g. CJK) survive.
+        // The previous `c as u8` cast truncated each char to a single byte.
+        for &b in s.as_bytes() {
+            UART.write(b);
         }
         Ok(())
     }

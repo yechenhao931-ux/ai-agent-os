@@ -38,8 +38,14 @@ impl File for Stdout {
         panic!("Cannot read from stdout!");
     }
     fn write(&self, user_buf: UserBuffer) -> usize {
+        // Push raw bytes to the UART. We avoid `from_utf8(...).unwrap()`
+        // because (a) the user may legitimately write non-UTF-8 bytes and
+        // (b) a multi-byte UTF-8 char can straddle two buffers across a
+        // page boundary, which would make per-buffer UTF-8 validation panic.
         for buffer in user_buf.buffers.iter() {
-            print!("{}", core::str::from_utf8(*buffer).unwrap());
+            for &b in buffer.iter() {
+                UART.write(b);
+            }
         }
         user_buf.len()
     }
