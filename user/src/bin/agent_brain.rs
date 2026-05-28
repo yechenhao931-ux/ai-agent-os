@@ -91,6 +91,21 @@ pub fn main() -> i32 {
 
     println!("[agent_brain] <<< received {} bytes", raw.len());
 
+    // Drain the rest of the stream until peer sends FIN (read returns 0).
+    // This is important: the kernel handler only ACKs the peer's FIN and
+    // sends our own FIN when it actually receives that FIN packet, and the
+    // virtio rx queue drops packets that arrive while nobody is reading.
+    // If we exit before draining, SLIRP's NAT entry lingers in a half-closed
+    // state, which is what makes subsequent agent_brain runs occasionally
+    // fail to establish a new connection.
+    loop {
+        let n = read(fd, &mut buf);
+        if n <= 0 {
+            break;
+        }
+        // Discard any straggling bytes past Content-Length.
+    }
+
     match headers_end {
         Some(hend) => {
             let head = core::str::from_utf8(&raw[..hend.saturating_sub(4)])

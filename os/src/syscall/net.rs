@@ -51,10 +51,14 @@ pub fn sys_connect_tcp(raddr: u32, lport: u16, rport: u16) -> isize {
     };
     NET_DEVICE.transmit(&syn_bytes);
 
-    // Spin until the handler completes the handshake. Bounded so a missing
-    // peer doesn't hang the kernel forever.
-    const MAX_SPINS: usize = 5_000_000;
+    // Synchronously consume packets until we see the SYN-ACK. NOTE: each
+    // call to net_interrupt_handler() invokes VirtIONet::recv() which
+    // posts ONE rx buffer and then spin-blocks until that buffer is filled.
+    // There is no non-blocking poll in this driver, so if the peer is
+    // unreachable this hangs (same behaviour as accept()).
+    const MAX_SPINS: usize = 5_000_00;
     let mut spins = 0;
+
     while !is_synacked(socket_index) {
         net_interrupt_handler();
         spins += 1;

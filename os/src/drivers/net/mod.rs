@@ -15,6 +15,8 @@ lazy_static! {
 pub trait NetDevice: Send + Sync + Any {
     fn transmit(&self, data: &[u8]);
     fn receive(&self, data: &mut [u8]) -> usize;
+    /// Non-blocking check: is there a packet ready to be received?
+    fn can_recv(&self) -> bool;
 }
 
 pub struct VirtIONetWrapper(UPIntrFreeCell<VirtIONet<'static, VirtioHal>>);
@@ -28,10 +30,17 @@ impl NetDevice for VirtIONetWrapper {
     }
 
     fn receive(&self, data: &mut [u8]) -> usize {
+        // NOTE: VirtIONet::recv() spin-blocks until a packet arrives. Only
+        // call this after can_recv() returns true if you need non-blocking
+        // semantics.
         self.0
             .exclusive_access()
             .recv(data)
             .expect("can't receive data")
+    }
+
+    fn can_recv(&self) -> bool {
+        self.0.exclusive_access().can_recv()
     }
 }
 

@@ -9,8 +9,15 @@ use crate::{drivers::NET_DEVICE, fs::File};
 use super::socket::get_s_a_by_index;
 use super::{
     LOSE_NET_STACK, net_interrupt_handler,
-    socket::{add_socket, pop_data, remove_socket},
+    socket::{add_socket, is_fin_received, pop_data, remove_socket},
 };
+
+// NOTE: There is intentionally no drain_rx() helper. The virtio-drivers
+// recv() call always posts a fresh rx buffer and then spin-blocks until the
+// device fills it. There is no non-blocking poll, so "drain pending packets"
+// is not actually expressible -- we'd just block waiting for more packets
+// that may never arrive. The kernel only consumes packets when something
+// actively reads (accept, read, connect_tcp's handshake spin).
 
 // add tcp packet info to this structure
 pub struct TCP {
@@ -78,9 +85,13 @@ impl File for TCP {
                     }
                 }
                 return left;
-            } else {
-                net_interrupt_handler();
             }
+            // Buffer empty: if peer has sent FIN, surface EOF to the user.
+            // Otherwise block waiting for the next packet.
+            if is_fin_received(self.socket_index) {
+                return 0;
+            }
+            net_interrupt_handler();
         }
     }
 
@@ -122,6 +133,39 @@ impl File for TCP {
 
 impl Drop for TCP {
     fn drop(&mut self) {
+        // Best-effort FIN+ACK so the peer (and the SLIRP NAT layer in QEMU)
+        // tear down their side instead of leaving a half-open connection
+        // around. If we skip this, the peer's own FIN piles up in the NIC
+        // rx queue with nobody to process it, and the next connection's
+        // SYN-ACK can be silently dropped once the ring fills.
+        if let Some((seq, ack)) = get_s_a_by_index(self.socket_index) {
+            // SOCKET_TABLE stores (peer.seq, peer.ack); our outgoing
+            // seq = peer.ack, ack = peer.seq.
+            let fin_bytes = {
+                let stack = LOSE_NET_STACK.0.exclusive_access();
+                let fin = TCPPacket {
+                    source_ip: stack.ip,
+                    source_mac: stack.mac,
+                    source_port: self.sport,
+                    dest_ip: self.target,
+                    dest_mac: MacAddress::new([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+                    dest_port: self.dport,
+                    data_len: 0,
+                    seq: ack,
+                    ack: seq,
+                    flags: TcpFlags::F | TcpFlags::A,
+                    win: 65535,
+                    urg: 0,
+                    data: &[],
+                };
+                fin.build_data()
+            };
+            NET_DEVICE.transmit(&fin_bytes);
+            // We can't synchronously drain the peer's ACK+FIN here without
+            // blocking on recv() forever, so just send our FIN and rely on
+            // the peer/SLIRP to clean up. virtio drops unposted packets,
+            // so nothing piles up on our side.
+        }
         remove_socket(self.socket_index)
     }
 }

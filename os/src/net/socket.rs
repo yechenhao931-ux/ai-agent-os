@@ -13,7 +13,8 @@ pub struct Socket {
     pub buffers: VecDeque<Vec<u8>>, // datas
     pub seq: u32,
     pub ack: u32,
-    pub synacked: bool, // client-side: true once SYN-ACK has been received
+    pub synacked: bool,     // client-side: true once SYN-ACK has been received
+    pub fin_received: bool, // peer has sent FIN -- treat as EOF after buffers drain
 }
 
 lazy_static! {
@@ -83,6 +84,7 @@ pub fn add_socket(raddr: IPv4, lport: u16, rport: u16) -> Option<usize> {
         seq: 0,
         ack: 0,
         synacked: false,
+        fin_received: false,
     };
 
     if index == usize::MAX {
@@ -130,6 +132,21 @@ pub fn is_synacked(index: usize) -> bool {
         .get(index)
         .and_then(|s| s.as_ref())
         .map_or(false, |s| s.synacked)
+}
+
+pub fn mark_fin_received(index: usize) {
+    let mut socket_table = SOCKET_TABLE.exclusive_access();
+    if let Some(Some(sock)) = socket_table.get_mut(index) {
+        sock.fin_received = true;
+    }
+}
+
+pub fn is_fin_received(index: usize) -> bool {
+    let socket_table = SOCKET_TABLE.exclusive_access();
+    socket_table
+        .get(index)
+        .and_then(|s| s.as_ref())
+        .map_or(false, |s| s.fin_received)
 }
 
 pub fn pop_data(index: usize) -> Option<Vec<u8>> {

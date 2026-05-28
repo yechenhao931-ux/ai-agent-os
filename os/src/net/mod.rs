@@ -10,7 +10,7 @@ use lose_net_stack::{LoseStack, MacAddress, TcpFlags, results::Packet};
 
 use crate::{
     drivers::NET_DEVICE,
-    net::socket::{get_socket, mark_synacked, push_data},
+    net::socket::{get_socket, mark_fin_received, mark_synacked, push_data},
     sync::UPIntrFreeCell,
 };
 
@@ -93,13 +93,27 @@ pub fn net_interrupt_handler() {
                 }
                 return;
             } else if tcp_packet.flags.contains(TcpFlags::F) {
-                // tcp disconnected
+                // Peer is closing. ACK their FIN and send our own.
                 let reply_packet = tcp_packet.ack();
                 NET_DEVICE.transmit(&reply_packet.build_data());
 
                 let mut end_packet = reply_packet.ack();
                 end_packet.flags |= TcpFlags::F;
                 NET_DEVICE.transmit(&end_packet.build_data());
+
+                if let Some(socket_index) = get_socket(target, lport, rport) {
+                    // Push any data piggybacked on the FIN, then flag EOF so
+                    // TCP::read returns 0 once the buffer drains. Without
+                    // this, a single PSH+ACK+FIN packet would deliver its
+                    // data but leave the reader blocked forever waiting for
+                    // a non-existent next packet.
+                    if !tcp_packet.data.is_empty() {
+                        push_data(socket_index, tcp_packet.data.to_vec());
+                        set_s_a_by_index(socket_index, tcp_packet.seq, tcp_packet.ack);
+                    }
+                    mark_fin_received(socket_index);
+                }
+                return;
             } else if tcp_packet.flags.contains(TcpFlags::A) && tcp_packet.data_len == 0 {
                 return;
             }
