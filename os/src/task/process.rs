@@ -94,20 +94,15 @@ impl ProcessControlBlockInner {
     }
 
     pub fn del_program_brk(&mut self){
-        let old_brk = self.program_brk;
-        let new_brk = self.heap_bottom;
-        logln!("del heap heap_bottom {:08x} {:08x}",old_brk,new_brk);
+        logln!("del heap heap_bottom {:08x} decreases：-{:08x}",self.heap_bottom,self.program_brk - self.heap_bottom);
 
         let heap_start_vpn = VirtAddr::from(self.heap_bottom).floor();
-        let old_end_vpn = VirtAddr::from(old_brk).ceil();
-        let new_end_vpn = VirtAddr::from(new_brk).ceil();
-        if new_end_vpn > old_end_vpn {
-            panic!("heap_bottom exceeded program_brk");
-        }else if new_end_vpn < old_end_vpn{
-            self.memory_set
-                .shrink_to_area(heap_start_vpn, VirtAddr::from(new_brk));
-        }
-        self.program_brk = new_brk;
+
+        let new_end_vpn = VirtAddr::from(self.heap_bottom).floor();
+        self.memory_set
+                .shrink_to_area(heap_start_vpn, VirtAddr::from(new_end_vpn));
+
+        self.program_brk = self.heap_bottom;
     }
 }
 
