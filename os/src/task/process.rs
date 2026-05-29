@@ -96,7 +96,7 @@ impl ProcessControlBlockInner {
     }
 
     pub fn del_program_brk(&mut self){
-        logln!("del heap heap_bottom {:08x} decreases：-{:08x}",self.heap_bottom,self.program_brk - self.heap_bottom);
+        logln!("del heap heap_bottom {:08x} decreases：-{:08x}",self.heap_bottom,self.program_brk.saturating_sub(self.heap_bottom));
 
         let heap_start_vpn = VirtAddr::from(self.heap_bottom).floor();
 
