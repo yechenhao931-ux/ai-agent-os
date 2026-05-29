@@ -134,6 +134,18 @@ pub fn exit_current_and_run_next(exit_code: i32) {
         while process_inner.tasks.len() > 1 {
             process_inner.tasks.pop();
         }
+        let parent = process_inner
+            .parent
+            .as_ref()
+            .and_then(|w| w.upgrade());
+        drop(process_inner);
+        // Signal the parent's wait_condvar under its inner lock so a thread
+        // currently in sys_waitpid cannot miss this transition.
+        if let Some(parent) = parent {
+            let parent_inner = parent.inner_exclusive_access();
+            parent.wait_condvar.signal();
+            drop(parent_inner);
+        }
     }
     drop(process);
     // we do not have to save task context

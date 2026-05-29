@@ -16,6 +16,9 @@ use alloc::vec::Vec;
 pub struct ProcessControlBlock {
     // immutable
     pub pid: PidHandle,
+    // Signaled when a child of this process becomes a zombie, so a thread
+    // blocked in sys_waitpid can re-check and reap it.
+    pub wait_condvar: Condvar,
     // mutable
     inner: UPIntrFreeCell<ProcessControlBlockInner>,
 }
@@ -121,6 +124,7 @@ impl ProcessControlBlock {
         let pid_handle = pid_alloc();
         let process = Arc::new(Self {
             pid: pid_handle,
+            wait_condvar: Condvar::new(),
             inner: unsafe {
                 UPIntrFreeCell::new(ProcessControlBlockInner {
                     is_zombie: false,
@@ -258,6 +262,7 @@ impl ProcessControlBlock {
         // create child process pcb
         let child = Arc::new(Self {
             pid,
+            wait_condvar: Condvar::new(),
             inner: unsafe {
                 UPIntrFreeCell::new(ProcessControlBlockInner {
                     is_zombie: false,
