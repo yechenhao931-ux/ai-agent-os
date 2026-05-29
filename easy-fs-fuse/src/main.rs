@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 const BLOCK_SZ: usize = 512;
 
-const bin_apps: [&str; 3] = ["ls", "mkdir", "echo"];
+const bin_apps: [&str; 4] = ["ls", "mkdir", "echo", "initproc"];
 struct BlockFile(Mutex<File>);
 
 impl BlockDevice for BlockFile {

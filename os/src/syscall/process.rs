@@ -1,4 +1,5 @@
 use crate::fs::{OpenFlags, open_file};
+use crate::fs::BIN_INODE;
 use crate::mm::{UserBuffer, translated_byte_buffer, translated_ref, translated_refmut, translated_str};
 use crate::task::{
     SignalFlags, current_process, current_task, current_user_token, exit_current_and_run_next,
@@ -62,7 +63,18 @@ pub fn sys_exec(path: *const u8, mut args: *const usize) -> isize {
             args = args.add(1);
         }
     }
+
     let process = current_process();
+
+    if let Some(app_inode) = open_file(&BIN_INODE, path.as_str(), OpenFlags::RDONLY) {
+        let all_data = app_inode.read_all();
+        let argc = args_vec.len();
+        process.exec(all_data.as_slice(), args_vec);
+        // return argc because cx.x[10] will be covered with it later
+        return argc as isize;
+    } 
+
+    
     let cwd = process.inner_exclusive_access().cwd.clone();
     if let Some(app_inode) = open_file(&cwd, path.as_str(), OpenFlags::RDONLY) {
         let all_data = app_inode.read_all();

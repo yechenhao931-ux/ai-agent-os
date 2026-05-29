@@ -12,7 +12,7 @@ pub trait File: Send + Sync {
 }
 
 pub use inode::{
-    OpenFlags, ROOT_INODE, list_apps, mkdir_at, open_file, resolve_path,
+    OpenFlags, ROOT_INODE, BIN_INODE, list_apps, mkdir_at, open_file, resolve_path,
 };
 pub use pipe::make_pipe;
 pub use stdio::{Stdin, Stdout};

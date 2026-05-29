@@ -121,7 +121,7 @@ impl EasyFileSystem {
         let root_inode =  Inode::new(0, block_id, block_offset, Arc::clone(efs), block_device);
 
         let bin_inode_id = root_inode.find("bin").unwrap().inode_id();
-        
+        let (block_id, block_offset) = efs.lock().get_disk_inode_pos(bin_inode_id);
         Inode::new(bin_inode_id, block_id, block_offset, Arc::clone(efs), Arc::clone(&efs.lock().block_device))
     }
 
