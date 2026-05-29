@@ -1,6 +1,8 @@
+use core::ops::Deref;
+
 use super::{
-    block_cache_sync_all, get_block_cache, Bitmap, BlockDevice, DiskInode, DiskInodeType, Inode,
-    SuperBlock,
+    block_cache_sync_all, get_block_cache, Bitmap, BlockDevice, DirEntry, DiskInode, DiskInodeType,
+    Inode, SuperBlock, DIRENT_SZ,
 };
 use crate::BLOCK_SZ;
 use alloc::sync::Arc;
@@ -74,8 +76,13 @@ impl EasyFileSystem {
             .modify(root_inode_offset, |disk_inode: &mut DiskInode| {
                 disk_inode.initialize(DiskInodeType::Directory);
             });
+        let efs = Arc::new(Mutex::new(efs));
+        // populate `.` and `..` on the root, both pointing to itself
+        let root = Self::root_inode(&efs);
+        root.write_at(0, DirEntry::new(".", 0).as_bytes());
+        root.write_at(DIRENT_SZ, DirEntry::new("..", 0).as_bytes());
         block_cache_sync_all();
-        Arc::new(Mutex::new(efs))
+        efs
     }
 
     pub fn open(block_device: Arc<dyn BlockDevice>) -> Arc<Mutex<Self>> {
@@ -105,7 +112,17 @@ impl EasyFileSystem {
         // acquire efs lock temporarily
         let (block_id, block_offset) = efs.lock().get_disk_inode_pos(0);
         // release efs lock
-        Inode::new(block_id, block_offset, Arc::clone(efs), block_device)
+        Inode::new(0, block_id, block_offset, Arc::clone(efs), block_device)
+    }
+
+    pub fn bin_inode(efs: &Arc<Mutex<Self>>) ->  Inode {
+        let block_device = Arc::clone(&efs.lock().block_device);
+        let (block_id, block_offset) = efs.lock().get_disk_inode_pos(0);
+        let root_inode =  Inode::new(0, block_id, block_offset, Arc::clone(efs), block_device);
+
+        let bin_inode_id = root_inode.find("bin").unwrap().inode_id();
+        
+        Inode::new(bin_inode_id, block_id, block_offset, Arc::clone(efs), Arc::clone(&efs.lock().block_device))
     }
 
     pub fn get_disk_inode_pos(&self, inode_id: u32) -> (u32, usize) {

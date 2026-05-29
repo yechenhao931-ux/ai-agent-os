@@ -2,6 +2,7 @@ use super::File;
 use crate::drivers::BLOCK_DEVICE;
 use crate::mm::UserBuffer;
 use crate::sync::UPIntrFreeCell;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use bitflags::*;
@@ -48,6 +49,11 @@ lazy_static! {
         let efs = EasyFileSystem::open(BLOCK_DEVICE.clone());
         Arc::new(EasyFileSystem::root_inode(&efs))
     };
+
+    pub static ref BIN_INODE: Arc<Inode> = {
+        let efs = EasyFileSystem::open(BLOCK_DEVICE.clone());
+        Arc::new(EasyFileSystem::bin_inode(&efs))
+    };
 }
 
 pub fn list_apps() {
@@ -82,27 +88,82 @@ impl OpenFlags {
     }
 }
 
-pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
+/// Resolve `path` (absolute starts with `/`, otherwise relative to `cwd`).
+/// Returns the target inode, or None on any missing segment.
+pub fn resolve_path(cwd: &Arc<Inode>, path: &str) -> Option<Arc<Inode>> {
+    let start = if path.starts_with('/') {
+        ROOT_INODE.clone()
+    } else {
+        cwd.clone()
+    };
+    // empty / "/" -> the start itself
+    if path.split('/').all(|s| s.is_empty()) {
+        return Some(start);
+    }
+    start.find_path(path)
+}
+
+/// Split `path` into (parent_dir_inode, last_segment_name) used by
+/// CREATE-style operations (`open` w/ CREATE, `mkdir`). Returns None if any
+/// intermediate directory is missing or the path is empty.
+pub fn resolve_parent(cwd: &Arc<Inode>, path: &str) -> Option<(Arc<Inode>, String)> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let start = if path.starts_with('/') {
+        ROOT_INODE.clone()
+    } else {
+        cwd.clone()
+    };
+    let (last, rest) = segments.split_last().unwrap();
+    let parent = if rest.is_empty() {
+        start
+    } else {
+        // rejoin without leading slash; find_path treats absolute & relative the same
+        let mut joined = String::new();
+        for (i, seg) in rest.iter().enumerate() {
+            if i > 0 {
+                joined.push('/');
+            }
+            joined.push_str(seg);
+        }
+        start.find_path(&joined)?
+    };
+    Some((parent, String::from(*last)))
+}
+
+pub fn open_file(cwd: &Arc<Inode>, path: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     let (readable, writable) = flags.read_write();
     if flags.contains(OpenFlags::CREATE) {
-        if let Some(inode) = ROOT_INODE.find(name) {
-            // clear size
+        let (parent, name) = resolve_parent(cwd, path)?;
+        if let Some(inode) = parent.find(&name) {
+            // existing file: truncate
             inode.clear();
             Some(Arc::new(OSInode::new(readable, writable, inode)))
         } else {
-            // create file
-            ROOT_INODE
-                .create(name)
+            parent
+                .create(&name)
                 .map(|inode| Arc::new(OSInode::new(readable, writable, inode)))
         }
     } else {
-        ROOT_INODE.find(name).map(|inode| {
+        resolve_path(cwd, path).map(|inode| {
             if flags.contains(OpenFlags::TRUNC) {
                 inode.clear();
             }
             Arc::new(OSInode::new(readable, writable, inode))
         })
     }
+}
+
+/// Create a directory at `path`. Parent must exist; final component must not.
+/// Returns the new directory inode, or None on failure.
+pub fn mkdir_at(cwd: &Arc<Inode>, path: &str) -> Option<Arc<Inode>> {
+    let (parent, name) = resolve_parent(cwd, path)?;
+    if parent.find(&name).is_some() {
+        return None;
+    }
+    parent.create_dir(&name)
 }
 
 impl File for OSInode {

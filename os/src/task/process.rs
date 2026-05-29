@@ -3,8 +3,9 @@ use super::id::RecycleAllocator;
 use super::manager::insert_into_pid2process;
 use super::{PidHandle, pid_alloc};
 use super::{SignalFlags, add_task};
-use crate::fs::{File, Stdin, Stdout};
+use crate::fs::{File, ROOT_INODE, Stdin, Stdout};
 use crate::mm::{KERNEL_SPACE, MemorySet, VirtAddr, translated_refmut};
+use easy_fs::Inode;
 use crate::sync::{Condvar, Mutex, Semaphore, UPIntrFreeCell, UPIntrRefMut};
 use crate::trap::{TrapContext, trap_handler};
 use alloc::string::String;
@@ -26,6 +27,7 @@ pub struct ProcessControlBlockInner {
     pub children: Vec<Arc<ProcessControlBlock>>,
     pub exit_code: i32,
     pub fd_table: Vec<Option<Arc<dyn File + Send + Sync>>>,
+    pub cwd: Arc<Inode>,
     pub signals: SignalFlags,
     pub heap_bottom: usize,
     pub program_brk: usize,
@@ -134,6 +136,7 @@ impl ProcessControlBlock {
                         // 2 -> stderr
                         Some(Arc::new(Stdout)),
                     ],
+                    cwd: ROOT_INODE.clone(),
                     signals: SignalFlags::empty(),
                     heap_bottom,
                     program_brk: heap_bottom,
@@ -263,6 +266,7 @@ impl ProcessControlBlock {
                     children: Vec::new(),
                     exit_code: 0,
                     fd_table: new_fd_table,
+                    cwd: parent.cwd.clone(),
                     signals: SignalFlags::empty(),
                     heap_bottom: parent.heap_bottom,
                     program_brk: parent.program_brk,

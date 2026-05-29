@@ -178,7 +178,7 @@ impl TaskUserRes {
             .memory_set
             .remove_area_with_start_vpn(trap_cx_bottom_va.into());
 
-        process_inner.del_program_brk();
+        //process_inner.del_program_brk();
     }
 
     #[allow(unused)]

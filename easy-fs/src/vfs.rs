@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use spin::{Mutex, MutexGuard};
 
 pub struct Inode {
+    inode_id: u32,
     block_id: usize,
     block_offset: usize,
     fs: Arc<Mutex<EasyFileSystem>>,
@@ -17,17 +18,31 @@ pub struct Inode {
 impl Inode {
     /// We should not acquire efs lock here.
     pub fn new(
+        inode_id: u32,
         block_id: u32,
         block_offset: usize,
         fs: Arc<Mutex<EasyFileSystem>>,
         block_device: Arc<dyn BlockDevice>,
     ) -> Self {
         Self {
+            inode_id,
             block_id: block_id as usize,
             block_offset,
             fs,
             block_device,
         }
+    }
+
+    pub fn inode_id(&self) -> u32 {
+        self.inode_id
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.read_disk_inode(|disk_inode| disk_inode.is_dir())
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.read_disk_inode(|disk_inode| disk_inode.is_file())
     }
 
     fn read_disk_inode<V>(&self, f: impl FnOnce(&DiskInode) -> V) -> V {
@@ -65,6 +80,7 @@ impl Inode {
             self.find_inode_id(name, disk_inode).map(|inode_id| {
                 let (block_id, block_offset) = fs.get_disk_inode_pos(inode_id);
                 Arc::new(Self::new(
+                    inode_id,
                     block_id,
                     block_offset,
                     self.fs.clone(),
@@ -72,6 +88,19 @@ impl Inode {
                 ))
             })
         })
+    }
+
+    /// Walk a `/`-separated path starting from this inode. Empty segments
+    /// (leading `/`, `//`) are skipped, so absolute paths work when called
+    /// on the root inode. `.` and `..` resolve via on-disk dirents.
+    pub fn find_path(&self, path: &str) -> Option<Arc<Inode>> {
+        let mut segments = path.split('/').filter(|s| !s.is_empty());
+        let first = segments.next()?;
+        let mut current = self.find(first)?;
+        for seg in segments {
+            current = current.find(seg)?;
+        }
+        Some(current)
     }
 
     fn increase_size(
@@ -92,35 +121,40 @@ impl Inode {
     }
 
     pub fn create(&self, name: &str) -> Option<Arc<Inode>> {
+        self.create_inner(name, DiskInodeType::File)
+    }
+
+    pub fn create_dir(&self, name: &str) -> Option<Arc<Inode>> {
+        self.create_inner(name, DiskInodeType::Directory)
+    }
+
+    fn create_inner(&self, name: &str, type_: DiskInodeType) -> Option<Arc<Inode>> {
         let mut fs = self.fs.lock();
-        let op = |root_inode: &mut DiskInode| {
-            // assert it is a directory
-            assert!(root_inode.is_dir());
-            // has the file been created?
-            self.find_inode_id(name, root_inode)
+        let op = |dir_inode: &mut DiskInode| {
+            // assert self is a directory
+            assert!(dir_inode.is_dir());
+            // already exists?
+            self.find_inode_id(name, dir_inode)
         };
         if self.modify_disk_inode(op).is_some() {
             return None;
         }
-        // create a new file
-        // alloc a inode with an indirect block
+        // alloc & initialize the new inode
         let new_inode_id = fs.alloc_inode();
-        // initialize inode
         let (new_inode_block_id, new_inode_block_offset) = fs.get_disk_inode_pos(new_inode_id);
+        let is_dir = type_ == DiskInodeType::Directory;
         get_block_cache(new_inode_block_id as usize, Arc::clone(&self.block_device))
             .lock()
             .modify(new_inode_block_offset, |new_inode: &mut DiskInode| {
-                new_inode.initialize(DiskInodeType::File);
+                new_inode.initialize(type_);
             });
-        self.modify_disk_inode(|root_inode| {
-            // append file in the dirent
-            let file_count = (root_inode.size as usize) / DIRENT_SZ;
+        // append a dirent in self pointing to the new inode
+        self.modify_disk_inode(|dir_inode| {
+            let file_count = (dir_inode.size as usize) / DIRENT_SZ;
             let new_size = (file_count + 1) * DIRENT_SZ;
-            // increase size
-            self.increase_size(new_size as u32, root_inode, &mut fs);
-            // write dirent
+            self.increase_size(new_size as u32, dir_inode, &mut fs);
             let dirent = DirEntry::new(name, new_inode_id);
-            root_inode.write_at(
+            dir_inode.write_at(
                 file_count * DIRENT_SZ,
                 dirent.as_bytes(),
                 &self.block_device,
@@ -128,15 +162,24 @@ impl Inode {
         });
 
         let (block_id, block_offset) = fs.get_disk_inode_pos(new_inode_id);
-        block_cache_sync_all();
-        // return inode
-        Some(Arc::new(Self::new(
+        let parent_id = self.inode_id;
+        drop(fs);
+        let new_inode = Arc::new(Self::new(
+            new_inode_id,
             block_id,
             block_offset,
             self.fs.clone(),
             self.block_device.clone(),
-        )))
-        // release efs lock automatically by compiler
+        ));
+        // populate `.` and `..` for new directories
+        if is_dir {
+            let dot = DirEntry::new(".", new_inode_id);
+            new_inode.write_at(0, dot.as_bytes());
+            let dotdot = DirEntry::new("..", parent_id);
+            new_inode.write_at(DIRENT_SZ, dotdot.as_bytes());
+        }
+        block_cache_sync_all();
+        Some(new_inode)
     }
 
     pub fn ls(&self) -> Vec<String> {

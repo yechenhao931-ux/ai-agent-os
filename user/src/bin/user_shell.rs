@@ -16,7 +16,7 @@ const LINE_START: &str = ">> ";
 use alloc::string::String;
 use alloc::vec::Vec;
 use user_lib::console::getchar;
-use user_lib::{OpenFlags, close, dup, exec, fork, open, pipe, waitpid, write};
+use user_lib::{OpenFlags, chdir, close, dup, exec, fork, open, pipe, waitpid, write};
 
 #[derive(Debug)]
 struct ProcessArguments {
@@ -97,6 +97,21 @@ pub fn main() -> i32 {
                             continue;
                         }
                     };
+                    // `cd` must be a shell builtin: each forked child gets its
+                    // own cwd, so running it via fork+exec wouldn't affect us.
+                    let trimmed = cmd.trim();
+                    if trimmed == "cd" || trimmed.starts_with("cd ") {
+                        let arg = trimmed[2..].trim();
+                        let target = if arg.is_empty() { "/" } else { arg };
+                        let mut nt = String::from(target);
+                        nt.push('\0');
+                        if chdir(nt.as_str()) != 0 {
+                            println!("cd: no such directory: {}", target);
+                        }
+                        line.clear();
+                        print!("{}", LINE_START);
+                        continue;
+                    }
                     let splited: Vec<_> = cmd.split('|').collect();
                     let process_arguments_list: Vec<_> = splited
                         .iter()

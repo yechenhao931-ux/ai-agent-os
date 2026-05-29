@@ -31,6 +31,13 @@ pub fn write(fd: usize, buf: &[u8]) -> isize {
 pub fn list_dir(buf: &mut [u8]) -> isize {
     sys_list_dir(buf)
 }
+pub fn chdir(path: &str) -> isize {
+    // syscall reads up to a NUL byte, so callers must pass a NUL-terminated str.
+    sys_chdir(path)
+}
+pub fn mkdir(path: &str) -> isize {
+    sys_mkdir(path)
+}
 pub fn list_process(buf: &mut [u8]) -> isize {
     sys_list_process(buf)
 }

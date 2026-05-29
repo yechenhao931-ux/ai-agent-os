@@ -1,4 +1,4 @@
-use crate::fs::{OpenFlags, ROOT_INODE, make_pipe, open_file};
+use crate::fs::{OpenFlags, make_pipe, mkdir_at, open_file, resolve_path};
 use crate::mm::{UserBuffer, translated_byte_buffer, translated_refmut, translated_str};
 use crate::task::{current_process, current_user_token};
 use alloc::string::String;
@@ -48,11 +48,38 @@ pub fn sys_open(path: *const u8, flags: u32) -> isize {
     let process = current_process();
     let token = current_user_token();
     let path = translated_str(token, path);
-    if let Some(inode) = open_file(path.as_str(), OpenFlags::from_bits(flags).unwrap()) {
+    let cwd = process.inner_exclusive_access().cwd.clone();
+    if let Some(inode) = open_file(&cwd, path.as_str(), OpenFlags::from_bits(flags).unwrap()) {
         let mut inner = process.inner_exclusive_access();
         let fd = inner.alloc_fd();
         inner.fd_table[fd] = Some(inode);
         fd as isize
+    } else {
+        -1
+    }
+}
+
+pub fn sys_chdir(path: *const u8) -> isize {
+    let process = current_process();
+    let token = current_user_token();
+    let path = translated_str(token, path);
+    let cwd = process.inner_exclusive_access().cwd.clone();
+    match resolve_path(&cwd, path.as_str()) {
+        Some(inode) if inode.is_dir() => {
+            process.inner_exclusive_access().cwd = inode;
+            0
+        }
+        _ => -1,
+    }
+}
+
+pub fn sys_mkdir(path: *const u8) -> isize {
+    let process = current_process();
+    let token = current_user_token();
+    let path = translated_str(token, path);
+    let cwd = process.inner_exclusive_access().cwd.clone();
+    if mkdir_at(&cwd, path.as_str()).is_some() {
+        0
     } else {
         -1
     }
@@ -89,7 +116,9 @@ pub fn sys_pipe(pipe: *mut usize) -> isize {
 /// Returns the number of bytes written on success, or -1 if the buffer is
 /// too small to hold the full listing.
 pub fn sys_list_dir(buf: *mut u8, len: usize) -> isize {
-    let entries = ROOT_INODE.ls();
+    let process = current_process();
+    let cwd = process.inner_exclusive_access().cwd.clone();
+    let entries = cwd.ls();
     let mut s = String::new();
     for (i, name) in entries.iter().enumerate() {
         if i > 0 {
