@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 const BLOCK_SZ: usize = 512;
 
+const bin_apps: [&str; 3] = ["ls", "mkdir", "echo"];
 struct BlockFile(Mutex<File>);
 
 impl BlockDevice for BlockFile {
@@ -72,17 +73,34 @@ fn easy_fs_pack() -> std::io::Result<()> {
             let mut name_with_ext = dir_entry.unwrap().file_name().into_string().unwrap();
             name_with_ext.drain(name_with_ext.find('.').unwrap()..name_with_ext.len());
             name_with_ext
-        })
+        }).filter(|x| !bin_apps.contains(&x.as_str()))
         .collect();
-    for app in apps {
-        // load app data from host file system
-        let mut host_file = File::open(format!("{}{}", target_path, app)).unwrap();
+
+
+    let bin_node = root_inode.create_dir("bin").unwrap();
+
+    for bin_app in bin_apps{
+        let mut host_file = File::open(format!("{}{}", target_path, bin_app)).unwrap();
         let mut all_data: Vec<u8> = Vec::new();
         host_file.read_to_end(&mut all_data).unwrap();
         // create a file in easy-fs
-        let inode = root_inode.create(app.as_str()).unwrap();
+        let inode = bin_node.create(bin_app).unwrap();
         // write data to easy-fs
         inode.write_at(0, all_data.as_slice());
+    }
+
+
+    for app in apps {
+        
+            // load app data from host file system
+            let mut host_file = File::open(format!("{}{}", target_path, app)).unwrap();
+            let mut all_data: Vec<u8> = Vec::new();
+            host_file.read_to_end(&mut all_data).unwrap();
+            // create a file in easy-fs
+            let inode = root_inode.create(app.as_str()).unwrap();
+            // write data to easy-fs
+            inode.write_at(0, all_data.as_slice());
+        
     }
     // list apps
     // for app in root_inode.ls() {
@@ -150,6 +168,40 @@ fn efs_test() -> std::io::Result<()> {
     random_str_test(400 * BLOCK_SZ);
     random_str_test(1000 * BLOCK_SZ);
     random_str_test(2000 * BLOCK_SZ);
+
+    // --- directory & path tests ---
+    // Inlined here (rather than a separate #[test]) because BLOCK_CACHE_MANAGER
+    // is a global static — running two #[test]s in the same process would mix
+    // cached blocks from different BlockFile devices and corrupt state.
+    let root = Arc::new(EasyFileSystem::root_inode(&efs));
+    // root already has `.` and `..` written at fs creation time
+    assert_eq!(root.find(".").unwrap().inode_id(), 0);
+    assert_eq!(root.find("..").unwrap().inode_id(), 0);
+
+    let dir1 = root.create_dir("dir1").unwrap();
+    assert!(dir1.is_dir());
+    let dir2 = dir1.create_dir("dir2").unwrap();
+    let hello = dir2.create("hello").unwrap();
+    assert!(hello.is_file());
+    let msg = b"hi from a nested file";
+    hello.write_at(0, msg);
+
+    // absolute path from root
+    let found = root.find_path("/dir1/dir2/hello").unwrap();
+    let mut path_buf = [0u8; 64];
+    let len = found.read_at(0, &mut path_buf);
+    assert_eq!(&path_buf[..len], msg);
+
+    // `cd ..` works through the on-disk `..` dirent
+    let up = dir2.find("..").unwrap();
+    assert_eq!(up.inode_id(), dir1.inode_id());
+    let here = dir2.find(".").unwrap();
+    assert_eq!(here.inode_id(), dir2.inode_id());
+
+    // mixed path with `..`
+    let found2 = root.find_path("dir1/dir2/../dir2/hello").unwrap();
+    let len = found2.read_at(0, &mut path_buf);
+    assert_eq!(&path_buf[..len], msg);
 
     Ok(())
 }
