@@ -99,15 +99,21 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
             .any(|p| pid == -1 || pid as usize == p.getpid())
         {
             return -1;
+        // ---- release current PCB
         }
         let pair = inner.children.iter().enumerate().find(|(_, p)| {
+        // ++++ temporarily access child PCB exclusively
             p.inner_exclusive_access().is_zombie && (pid == -1 || pid as usize == p.getpid())
+        // ++++ release child PCB
         });
         if let Some((idx, _)) = pair {
             let child = inner.children.remove(idx);
+        // confirm that child will be deallocated after being removed from children list
             assert_eq!(Arc::strong_count(&child), 1);
             let found_pid = child.getpid();
+        // ++++ temporarily access child PCB exclusively
             let exit_code = child.inner_exclusive_access().exit_code;
+        // ++++ release child PCB
             *translated_refmut(inner.memory_set.token(), exit_code_ptr) = exit_code;
             return found_pid as isize;
         }
