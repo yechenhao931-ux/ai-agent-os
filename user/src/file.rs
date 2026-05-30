@@ -25,6 +25,13 @@ pub fn pipe(pipe_fd: &mut [usize]) -> isize {
 pub fn read(fd: usize, buf: &mut [u8]) -> isize {
     sys_read(fd, buf)
 }
+/// Cooked-mode line read. On stdin, blocks until the user hits Enter,
+/// echoing characters and handling backspace inside the kernel. Returns the
+/// number of bytes placed in `buf` (no trailing newline), or -1 if `fd` does
+/// not support cooked reads.
+pub fn read_line(fd: usize, buf: &mut [u8]) -> isize {
+    sys_read_line(fd, buf)
+}
 pub fn write(fd: usize, buf: &[u8]) -> isize {
     sys_write(fd, buf)
 }

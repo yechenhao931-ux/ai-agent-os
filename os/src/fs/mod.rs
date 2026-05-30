@@ -9,6 +9,13 @@ pub trait File: Send + Sync {
     fn writable(&self) -> bool;
     fn read(&self, buf: UserBuffer) -> usize;
     fn write(&self, buf: UserBuffer) -> usize;
+    /// Cooked-mode line read: block until a full line is available, echoing
+    /// characters and handling backspace as they arrive. Returns the number
+    /// of bytes written into `buf` (not including the terminating newline),
+    /// or `None` if this fd does not support cooked-mode reads.
+    fn read_line(&self, _buf: UserBuffer) -> Option<usize> {
+        None
+    }
 }
 
 pub use inode::{

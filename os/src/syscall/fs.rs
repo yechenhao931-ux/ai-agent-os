@@ -44,6 +44,31 @@ pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> isize {
     }
 }
 
+/// Cooked-mode line read. Only fds whose backing file overrides
+/// `File::read_line` (i.e. Stdin) succeed; others return -1.
+pub fn sys_read_line(fd: usize, buf: *mut u8, len: usize) -> isize {
+    let token = current_user_token();
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() {
+        return -1;
+    }
+    if let Some(file) = &inner.fd_table[fd] {
+        let file = file.clone();
+        if !file.readable() {
+            return -1;
+        }
+        drop(inner);
+        let ub = UserBuffer::new(translated_byte_buffer(token, buf as *const u8, len));
+        match file.read_line(ub) {
+            Some(n) => n as isize,
+            None => -1,
+        }
+    } else {
+        -1
+    }
+}
+
 pub fn sys_open(path: *const u8, flags: u32) -> isize {
     let process = current_process();
     let token = current_user_token();

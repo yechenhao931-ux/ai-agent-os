@@ -10,6 +10,7 @@ const SYSCALL_CLOSE: usize = 57;
 const SYSCALL_PIPE: usize = 59;
 const SYSCALL_READ: usize = 63;
 const SYSCALL_WRITE: usize = 64;
+const SYSCALL_READ_LINE: usize = 65;
 const SYSCALL_EXIT: usize = 93;
 const SYSCALL_SLEEP: usize = 101;
 const SYSCALL_YIELD: usize = 124;
@@ -103,6 +104,13 @@ pub fn sys_pipe(pipe: &mut [usize]) -> isize {
 pub fn sys_read(fd: usize, buffer: &mut [u8]) -> isize {
     syscall(
         SYSCALL_READ,
+        [fd, buffer.as_mut_ptr() as usize, buffer.len()],
+    )
+}
+
+pub fn sys_read_line(fd: usize, buffer: &mut [u8]) -> isize {
+    syscall(
+        SYSCALL_READ_LINE,
         [fd, buffer.as_mut_ptr() as usize, buffer.len()],
     )
 }

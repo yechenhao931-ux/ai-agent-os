@@ -2,6 +2,12 @@ use super::File;
 use crate::drivers::chardev::CharDevice;
 use crate::drivers::chardev::UART;
 use crate::mm::UserBuffer;
+use alloc::vec::Vec;
+
+const LF: u8 = 0x0a;
+const CR: u8 = 0x0d;
+const BS: u8 = 0x08;
+const DEL: u8 = 0x7f;
 
 pub struct Stdin;
 pub struct Stdout;
@@ -25,6 +31,70 @@ impl File for Stdin {
     fn write(&self, _user_buf: UserBuffer) -> usize {
         panic!("Cannot write to stdin!");
     }
+    /// Cooked-mode line read. Blocks reading bytes from UART, echoing each
+    /// printable byte and processing backspace inline. Returns when the user
+    /// hits Enter (LF or CR) or the buffer fills. The terminating newline is
+    /// not written into `user_buf`.
+    fn read_line(&self, user_buf: UserBuffer) -> Option<usize> {
+        let cap = user_buf.len();
+        let mut line: Vec<u8> = Vec::new();
+        if cap == 0 {
+            return Some(0);
+        }
+        loop {
+            let ch = UART.read();
+            match ch {
+                LF | CR => {
+                    UART.write(b'\r');
+                    UART.write(b'\n');
+                    break;
+                }
+                BS | DEL => {
+                    if let Some(cells) = pop_last_utf8(&mut line) {
+                        for _ in 0..cells {
+                            UART.write(BS);
+                            UART.write(b' ');
+                            UART.write(BS);
+                        }
+                    }
+                }
+                _ => {
+                    if line.len() < cap {
+                        UART.write(ch);
+                        line.push(ch);
+                    }
+                }
+            }
+        }
+        // Copy `line` into `user_buf`. UserBuffer iterates byte-by-byte over
+        // physical slices spanning page boundaries.
+        let n = line.len();
+        for (i, p) in user_buf.into_iter().enumerate() {
+            if i >= n {
+                break;
+            }
+            unsafe {
+                p.write_volatile(line[i]);
+            }
+        }
+        Some(n)
+    }
+}
+
+/// Drop the trailing UTF-8 character from `buf`. Returns the visible cell
+/// width that was removed (1 for ASCII / 2-byte sequences, 2 for 3+-byte
+/// sequences which are CJK / emoji in practice).
+fn pop_last_utf8(buf: &mut Vec<u8>) -> Option<usize> {
+    if buf.is_empty() {
+        return None;
+    }
+    let mut start = buf.len() - 1;
+    while start > 0 && (buf[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+    }
+    let bytes = buf.len() - start;
+    buf.truncate(start);
+    Some(if bytes >= 3 { 2 } else { 1 })
 }
 
 impl File for Stdout {
