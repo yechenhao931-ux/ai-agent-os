@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use alloc::vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -5,24 +6,25 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::udp;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
 
-use crate::fs::{File, poll_events};
+use crate::fs::File;
+use crate::sync::Condvar;
 use crate::task::schedule;
 
-use super::NET_CONDVAR;
 use super::iface::{
-    NET_IFACE, NetIface, add_udp_socket, poll_now, remove_socket, with_udp_socket,
+    NET_IFACE, NetIface, add_udp_socket, poll_now, remove_socket, udp_ready, with_udp_socket,
 };
 
 pub struct UDP {
     pub handle: SocketHandle,
     pub target: Ipv4Address,
     pub dport: u16,
+    pub condvar: Arc<Condvar>,
     nonblocking: AtomicBool,
 }
 
 impl UDP {
     pub fn new(target: Ipv4Address, sport: u16, dport: u16) -> Option<Self> {
-        let handle = add_udp_socket();
+        let (handle, condvar) = add_udp_socket();
         let bound = with_udp_socket(handle, |sock| {
             sock.bind(IpListenEndpoint {
                 addr: None,
@@ -38,6 +40,7 @@ impl UDP {
             handle,
             target,
             dport,
+            condvar,
             nonblocking: AtomicBool::new(false),
         })
     }
@@ -51,7 +54,6 @@ impl File for UDP {
     fn readable(&self) -> bool {
         true
     }
-
     fn writable(&self) -> bool {
         true
     }
@@ -61,17 +63,9 @@ impl File for UDP {
     }
 
     fn poll(&self) -> u32 {
-        let mut ev = 0;
         NET_IFACE.exclusive_session(|net: &mut NetIface| {
-            let sock = net.sockets.get_mut::<udp::Socket>(self.handle);
-            if sock.can_recv() {
-                ev |= poll_events::POLLIN;
-            }
-            if sock.can_send() {
-                ev |= poll_events::POLLOUT;
-            }
-        });
-        ev
+            udp_ready(net.sockets.get::<udp::Socket>(self.handle))
+        })
     }
 
     fn read(&self, mut buf: crate::mm::UserBuffer) -> usize {
@@ -83,6 +77,9 @@ impl File for UDP {
                     let mut scratch = vec![0u8; total];
                     match sock.recv_slice(&mut scratch) {
                         Ok((n, _meta)) => {
+                            if let Some(w) = net.wakers.get_mut(&self.handle) {
+                                w.last_ready = udp_ready(sock);
+                            }
                             let mut left = 0;
                             for chunk in buf.buffers.iter_mut() {
                                 if left >= n {
@@ -99,7 +96,7 @@ impl File for UDP {
                 } else if self.is_nonblocking() {
                     UdpReadAction::WouldBlock
                 } else {
-                    UdpReadAction::Block(NET_CONDVAR.wait_no_sched())
+                    UdpReadAction::Block(self.condvar.wait_no_sched())
                 }
             });
             match action {

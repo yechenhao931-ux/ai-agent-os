@@ -67,7 +67,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
         SYSCALL_ACCEPT => sys_accept(args[0] as _),
         SYSCALL_CONNECT_TCP => sys_connect_tcp(args[0] as _, args[1] as _, args[2] as _),
         SYSCALL_SET_NONBLOCKING => sys_set_nonblocking(args[0], args[1] != 0),
-        SYSCALL_POLL => sys_poll(args[0], args[1] as u32, args[2] as isize),
+        SYSCALL_POLL => sys_poll(args[0], args[1], args[2] as isize),
         SYSCALL_OPEN => sys_open(args[0] as *const u8, args[1] as u32),
         SYSCALL_CHDIR => sys_chdir(args[0] as *const u8),
         SYSCALL_MKDIR => sys_mkdir(args[0] as *const u8),

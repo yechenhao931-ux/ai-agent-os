@@ -1,30 +1,34 @@
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use smoltcp::wire::Ipv4Address;
 
-use crate::fs::poll_events;
+use crate::fs::{File, poll_events};
+use crate::mm::translated_refmut;
 use crate::net::NET_CONDVAR;
 use crate::net::port_table::{PortFd, accept_or_register, listen, promote};
 use crate::net::tcp::{ConnectProgress, TCP, connect_progress, start_connect};
 use crate::net::udp::UDP;
+use crate::sync::Condvar;
 use crate::task::{
-    block_current_and_run_next, current_process, current_task, current_trap_cx, schedule,
+    block_current_and_run_next, current_process, current_task, current_trap_cx, current_user_token,
+    schedule,
 };
 use crate::timer::{add_timer, get_time_ms};
 
-/// Hard cap on how long sys_connect_tcp will wait for the handshake before
-/// giving up. POSIX-equivalent: connect() with no SO_SNDTIMEO -- the
-/// kernel imposes its own ceiling so a misbehaving peer can't hang the
-/// caller forever. Apps that need a tighter deadline should layer their
-/// own poll() on top once sys_poll lands.
 const CONNECT_TIMEOUT_MS: usize = 5_000;
+
+#[repr(C)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: u32,
+    pub revents: u32,
+}
 
 fn ipv4_from_u32(raw: u32) -> Ipv4Address {
     let bytes = raw.to_be_bytes();
     Ipv4Address::new(bytes[0], bytes[1], bytes[2], bytes[3])
 }
 
-// UDP "connect" -- in our API this just binds a local UDP socket and
-// remembers the default destination.
 pub fn sys_connect(raddr: u32, lport: u16, rport: u16) -> isize {
     let target = ipv4_from_u32(raddr);
     let udp = match UDP::new(target, lport, rport) {
@@ -38,13 +42,10 @@ pub fn sys_connect(raddr: u32, lport: u16, rport: u16) -> isize {
     fd as isize
 }
 
-// Outbound TCP connect with a real wall-clock deadline. smoltcp owns the
-// SYN retransmit logic; we just poll its state machine until Established
-// (success) or any other terminal state (failure / timeout).
 pub fn sys_connect_tcp(raddr: u32, lport: u16, rport: u16) -> isize {
     let target = ipv4_from_u32(raddr);
-    let handle = match start_connect(target, rport, lport) {
-        Some(h) => h,
+    let (handle, condvar) = match start_connect(target, rport, lport) {
+        Some(v) => v,
         None => return -1,
     };
 
@@ -53,32 +54,28 @@ pub fn sys_connect_tcp(raddr: u32, lport: u16, rport: u16) -> isize {
         match connect_progress(handle) {
             ConnectProgress::Established => break,
             ConnectProgress::Failed => {
-                // smoltcp gave up (peer RST, address unreachable, etc.).
-                // Drop the TCP wrapper will tear down the socket entry.
-                let _ = TCP::new(handle, lport, rport);
+                // Wrapping in TCP triggers Drop -> close()/remove.
+                let _ = TCP::new(handle, lport, rport, condvar.clone());
                 return -2;
             }
             ConnectProgress::Pending => {}
         }
         let now = get_time_ms();
         if now >= deadline {
-            // Hand the (still-pending) socket to TCP so Drop's
-            // close()/abort() can flush a RST out.
-            let _ = TCP::new(handle, lport, rport);
+            let _ = TCP::new(handle, lport, rport, condvar.clone());
             return -2;
         }
-        // 100ms ticks bound the latency between "smoltcp transitioned to
-        // Established" and "we noticed". The IRQ also signals NET_CONDVAR
-        // on state change but we deliberately don't queue on the condvar
-        // here -- combining add_timer with the condvar queue can fire
-        // wakeup_task twice, which double-adds the task to the ready
-        // queue. Pure timer-driven wait keeps the wakeup source single.
+        // Sleep until either smoltcp's IRQ-driven poll flips state (the
+        // per-socket condvar wakes us) OR the 100ms timer tick re-checks
+        // for the deadline. We deliberately use only the timer here to
+        // avoid double-wake races; the condvar wake is still useful for
+        // read/write paths where there's no deadline.
         let sleep_until = (now + 100).min(deadline);
         add_timer(sleep_until, current_task().unwrap());
         block_current_and_run_next();
     }
 
-    let tcp = TCP::new(handle, lport, rport);
+    let tcp = TCP::new(handle, lport, rport, condvar);
     let process = current_process();
     let mut inner = process.inner_exclusive_access();
     let fd = inner.alloc_fd();
@@ -86,7 +83,6 @@ pub fn sys_connect_tcp(raddr: u32, lport: u16, rport: u16) -> isize {
     fd as isize
 }
 
-// listen a port
 pub fn sys_listen(port: u16) -> isize {
     match listen(port) {
         Some(port_index) => {
@@ -95,19 +91,12 @@ pub fn sys_listen(port: u16) -> isize {
             let fd = inner.alloc_fd();
             let port_fd = PortFd::new(port_index);
             inner.fd_table[fd] = Some(Arc::new(port_fd));
-
-            // NOTICE: this returns the port_index, not the fd -- the user
-            // side passes this to sys_accept (preserving the old ABI).
             port_index as isize
         }
         None => -1,
     }
 }
 
-/// Toggle non-blocking mode on a file descriptor. Returns 0 on success,
-/// -1 if the fd is invalid. Read/write on a non-blocking fd that would
-/// otherwise block returns `usize::MAX` (cast to -1 / EAGAIN by the
-/// userspace wrapper).
 pub fn sys_set_nonblocking(fd: usize, on: bool) -> isize {
     let process = current_process();
     let inner = process.inner_exclusive_access();
@@ -120,18 +109,45 @@ pub fn sys_set_nonblocking(fd: usize, on: bool) -> isize {
     0
 }
 
-/// Wait until the given fd is readable, writable, or errored, with a
-/// millisecond deadline. Returns the bitmask of ready events, or 0 if the
-/// timeout elapsed, or -1 if the fd is invalid. `timeout_ms < 0` means
-/// "block forever".
-pub fn sys_poll(fd: usize, events: u32, timeout_ms: isize) -> isize {
-    let process = current_process();
-    let inner = process.inner_exclusive_access();
-    let f = match inner.fd_table.get(fd).and_then(|s| s.clone()) {
-        Some(f) => f,
-        None => return -1,
-    };
-    drop(inner);
+/// POSIX-style poll(): wait until any of the `n` `PollFd` entries becomes
+/// ready, or `timeout_ms` elapses. Writes back `revents` into each entry.
+/// Returns the number of entries with non-zero `revents`, 0 on timeout,
+/// -1 on a fatal error (e.g. null pointer or invalid count).
+///
+/// The kernel sleep source is the global NET_CONDVAR: any state change
+/// anywhere in the iface signals it. Per-socket condvars handle the
+/// targeted single-fd waits (TCP::read/write, accept); this multi-fd
+/// path needs the broadcast semantics.
+pub fn sys_poll(fds: usize, n: usize, timeout_ms: isize) -> isize {
+    if fds == 0 || n == 0 {
+        return -1;
+    }
+    let token = current_user_token();
+
+    // Snapshot the fd list once into kernel space + resolve File handles.
+    // We re-resolve readiness on every loop iteration but don't need to
+    // re-translate the user pointer.
+    let mut entries: Vec<(usize, u32, Option<Arc<dyn File + Send + Sync>>, usize)> =
+        Vec::with_capacity(n);
+    {
+        let process = current_process();
+        let inner = process.inner_exclusive_access();
+        for i in 0..n {
+            let pf_ptr = unsafe { (fds as *mut PollFd).add(i) };
+            let pf_ref = translated_refmut(token, pf_ptr);
+            // Reset revents up-front so a successful return only ever
+            // reports the events we deliberately set.
+            pf_ref.revents = 0;
+            let fd = pf_ref.fd;
+            let events = pf_ref.events;
+            let file = if fd < 0 {
+                None
+            } else {
+                inner.fd_table.get(fd as usize).and_then(|s| s.clone())
+            };
+            entries.push((fds + i * core::mem::size_of::<PollFd>(), events, file, fd as usize));
+        }
+    }
 
     let deadline = if timeout_ms < 0 {
         usize::MAX
@@ -140,9 +156,21 @@ pub fn sys_poll(fd: usize, events: u32, timeout_ms: isize) -> isize {
     };
 
     loop {
-        let ready = f.poll() & (events | poll_events::POLLERR | poll_events::POLLHUP);
-        if ready != 0 {
-            return ready as isize;
+        let mut ready_count: isize = 0;
+        for (entry_ptr, events, file_opt, _fd) in entries.iter() {
+            let pf_ref =
+                translated_refmut(token, *entry_ptr as *mut PollFd);
+            let revents = match file_opt {
+                None => poll_events::POLLERR,
+                Some(f) => f.poll() & (events | poll_events::POLLERR | poll_events::POLLHUP),
+            };
+            pf_ref.revents = revents;
+            if revents != 0 {
+                ready_count += 1;
+            }
+        }
+        if ready_count > 0 {
+            return ready_count;
         }
         let now = get_time_ms();
         if now >= deadline {
@@ -158,30 +186,27 @@ pub fn sys_poll(fd: usize, events: u32, timeout_ms: isize) -> isize {
     }
 }
 
-// accept a tcp connection. Race-free wait via accept_or_register.
 pub fn sys_accept(port_index: usize) -> isize {
     println!("accepting port {}", port_index);
 
-    while let Some(task_cx_ptr) = accept_or_register(port_index, &NET_CONDVAR) {
+    // Dummy reference -- accept_or_register uses the listen entry's own
+    // per-socket condvar, not this global. Kept in the signature to keep
+    // the lock-acquisition pattern obvious.
+    let dummy: &Condvar = &NET_CONDVAR;
+    while let Some(task_cx_ptr) = accept_or_register(port_index, dummy) {
         schedule(task_cx_ptr);
     }
 
-    // Promote the (now-Established) listening socket into a client TCP fd
-    // and install a fresh Listen socket in the slot so subsequent accepts
-    // on the same port can match.
-    let (client_handle, port) = match promote(port_index) {
+    let (client_handle, client_condvar, port) = match promote(port_index) {
         Some(v) => v,
         None => return -1,
     };
-    let tcp = TCP::new(client_handle, port, 0);
+    let tcp = TCP::new(client_handle, port, 0, client_condvar);
     let process = current_process();
     let mut inner = process.inner_exclusive_access();
     let fd = inner.alloc_fd();
     inner.fd_table[fd] = Some(Arc::new(tcp));
 
-    // Also stash the fd in the user's trap context return-value slot for
-    // ABI compat -- the old implementation set it inside the IRQ-side
-    // accept_connection and the syscall just returned it. Preserve that.
     let cx = current_trap_cx();
     cx.x[10] = fd;
     fd as isize

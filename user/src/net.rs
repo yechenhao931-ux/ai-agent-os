@@ -25,6 +25,16 @@ pub mod poll_events {
     pub const POLLHUP: u32 = 0x010;
 }
 
+/// One entry of the POSIX `pollfd[]` array. `events` is set by the
+/// caller; `revents` is filled in by the kernel before `poll()` returns.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: u32,
+    pub revents: u32,
+}
+
 /// Toggle non-blocking mode on a TCP/UDP fd. While non-blocking, `read`/
 /// `write` return `usize::MAX` (cast to -1 by user wrappers as needed)
 /// instead of sleeping when the underlying socket would block.
@@ -32,9 +42,24 @@ pub fn set_nonblocking(fd: usize, on: bool) -> isize {
     sys_set_nonblocking(fd, on)
 }
 
-/// Block (up to `timeout_ms`) until `fd` becomes ready for any of the
-/// requested events. Returns the bitmask of events that are now true,
-/// 0 on timeout, -1 on error. `timeout_ms < 0` means block forever.
-pub fn poll(fd: usize, events: u32, timeout_ms: i32) -> isize {
-    sys_poll(fd, events, timeout_ms)
+/// Block (up to `timeout_ms`) until any of the supplied `PollFd` entries
+/// becomes ready. Each entry's `revents` is overwritten in place with the
+/// bitmask of events that fired (always includes POLLERR/POLLHUP, even if
+/// the caller didn't request them). Returns the number of entries with a
+/// non-zero `revents`, 0 on timeout, or -1 on error. `timeout_ms < 0`
+/// means block forever.
+pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> isize {
+    sys_poll(fds.as_mut_ptr() as usize, fds.len(), timeout_ms)
+}
+
+/// Single-fd convenience over `poll()`: just check one fd with an
+/// event mask and timeout, return its `revents`.
+pub fn poll_one(fd: usize, events: u32, timeout_ms: i32) -> u32 {
+    let mut pf = [PollFd {
+        fd: fd as i32,
+        events,
+        revents: 0,
+    }];
+    let r = poll(&mut pf, timeout_ms);
+    if r > 0 { pf[0].revents } else { 0 }
 }

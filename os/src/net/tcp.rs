@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use alloc::vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -5,30 +6,32 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
 
-use crate::fs::{File, poll_events};
+use crate::fs::File;
+use crate::sync::Condvar;
 use crate::task::schedule;
 
-use super::NET_CONDVAR;
 use super::iface::{
-    NET_IFACE, NetIface, add_tcp_socket, poll_now, remove_socket, with_tcp_socket,
+    NET_IFACE, NetIface, add_tcp_socket, poll_now, remove_socket, tcp_ready, with_tcp_socket,
 };
 
-/// User-facing TCP file descriptor. Just a thin wrapper around a smoltcp
-/// SocketHandle plus the local/remote endpoint info we still need for
-/// diagnostics and Drop.
+/// User-facing TCP file descriptor. Each fd carries its own per-socket
+/// `condvar` so packet arrival for socket A doesn't wake every reader on
+/// socket B.
 pub struct TCP {
     pub handle: SocketHandle,
     pub lport: u16,
     pub rport: u16,
+    pub condvar: Arc<Condvar>,
     nonblocking: AtomicBool,
 }
 
 impl TCP {
-    pub fn new(handle: SocketHandle, lport: u16, rport: u16) -> Self {
+    pub fn new(handle: SocketHandle, lport: u16, rport: u16, condvar: Arc<Condvar>) -> Self {
         Self {
             handle,
             lport,
             rport,
+            condvar,
             nonblocking: AtomicBool::new(false),
         }
     }
@@ -38,16 +41,15 @@ impl TCP {
     }
 }
 
-/// Allocate a fresh TcpSocket, ask smoltcp to start a connect(), and return
-/// the handle. Caller is responsible for polling until the socket reaches
-/// `State::Established` (or surfaces an error). Returns `None` if the
-/// connect() call itself was rejected (e.g. bad address).
+/// Allocate a fresh TcpSocket, kick off connect(), return both its handle
+/// and its per-socket condvar so the caller can sleep on it while the
+/// handshake runs.
 pub fn start_connect(
     remote_ip: Ipv4Address,
     remote_port: u16,
     local_port: u16,
-) -> Option<SocketHandle> {
-    let handle = add_tcp_socket();
+) -> Option<(SocketHandle, Arc<Condvar>)> {
+    let (handle, condvar) = add_tcp_socket();
     let ok = NET_IFACE.exclusive_session(|net: &mut NetIface| {
         let sock = net.sockets.get_mut::<tcp::Socket>(handle);
         let remote = IpEndpoint::new(IpAddress::Ipv4(remote_ip), remote_port);
@@ -57,14 +59,10 @@ pub fn start_connect(
         remove_socket(handle);
         return None;
     }
-    // Kick the iface so the SYN actually leaves the building.
     poll_now();
-    Some(handle)
+    Some((handle, condvar))
 }
 
-/// Snapshot of a TCP socket's progress towards Established. Used by the
-/// connect-side wait loop to disambiguate "still working", "done",
-/// "peer refused".
 pub enum ConnectProgress {
     Pending,
     Established,
@@ -75,9 +73,6 @@ pub fn connect_progress(handle: SocketHandle) -> ConnectProgress {
     with_tcp_socket(handle, |sock| match sock.state() {
         tcp::State::Established => ConnectProgress::Established,
         tcp::State::SynSent | tcp::State::SynReceived => ConnectProgress::Pending,
-        // Anything past Established but not yet Closed counts as "we
-        // ended up connected, just briefly" -- but for connect() we
-        // treat anything other than Established as a failure.
         tcp::State::Closed
         | tcp::State::TimeWait
         | tcp::State::Closing
@@ -93,7 +88,6 @@ impl File for TCP {
     fn readable(&self) -> bool {
         true
     }
-
     fn writable(&self) -> bool {
         true
     }
@@ -103,23 +97,9 @@ impl File for TCP {
     }
 
     fn poll(&self) -> u32 {
-        let mut ev = 0;
         NET_IFACE.exclusive_session(|net: &mut NetIface| {
-            let sock = net.sockets.get_mut::<tcp::Socket>(self.handle);
-            if sock.can_recv() {
-                ev |= poll_events::POLLIN;
-            }
-            if sock.can_send() {
-                ev |= poll_events::POLLOUT;
-            }
-            if !sock.may_recv() && !sock.can_recv() {
-                ev |= poll_events::POLLHUP;
-            }
-            if matches!(sock.state(), tcp::State::Closed | tcp::State::TimeWait) {
-                ev |= poll_events::POLLERR;
-            }
-        });
-        ev
+            tcp_ready(net.sockets.get::<tcp::Socket>(self.handle))
+        })
     }
 
     fn read(&self, mut buf: crate::mm::UserBuffer) -> usize {
@@ -127,14 +107,16 @@ impl File for TCP {
             let action = NET_IFACE.exclusive_session(|net: &mut NetIface| {
                 let sock = net.sockets.get_mut::<tcp::Socket>(self.handle);
                 if sock.can_recv() {
-                    // Slow path: linearize the user buffer chunks and copy
-                    // out of smoltcp's ring. The ring already holds in-order,
-                    // duplicate-suppressed bytes -- nothing TCP-protocol-y
-                    // to worry about up here.
                     let total: usize = buf.buffers.iter().map(|b| b.len()).sum();
                     let mut scratch = vec![0u8; total];
                     match sock.recv_slice(&mut scratch) {
                         Ok(n) => {
+                            // Reset the cached readiness so the next round
+                            // of new data wakes us again rather than being
+                            // suppressed as "still ready".
+                            if let Some(w) = net.wakers.get_mut(&self.handle) {
+                                w.last_ready = tcp_ready(sock);
+                            }
                             let mut left = 0;
                             for chunk in buf.buffers.iter_mut() {
                                 if left >= n {
@@ -149,13 +131,13 @@ impl File for TCP {
                         Err(_) => ReadAction::Eof,
                     }
                 } else if !sock.may_recv() {
-                    // Peer closed write half (their FIN arrived) and we've
-                    // drained everything they sent -- standard EOF.
                     ReadAction::Eof
                 } else if self.is_nonblocking() {
                     ReadAction::WouldBlock
                 } else {
-                    ReadAction::Block(NET_CONDVAR.wait_no_sched())
+                    // Hold NET_IFACE lock across queueing so an IRQ can't
+                    // signal between our readiness check and our enqueue.
+                    ReadAction::Block(self.condvar.wait_no_sched())
                 }
             });
             match action {
@@ -164,14 +146,13 @@ impl File for TCP {
                     return n;
                 }
                 ReadAction::Eof => return 0,
-                ReadAction::WouldBlock => return usize::MAX, // sentinel; user side translates to EAGAIN
+                ReadAction::WouldBlock => return usize::MAX,
                 ReadAction::Block(ptr) => schedule(ptr),
             }
         }
     }
 
     fn write(&self, buf: crate::mm::UserBuffer) -> usize {
-        // Flatten user chunks once; smoltcp wants a contiguous &[u8] anyway.
         let mut data = vec![0u8; buf.len()];
         let mut left = 0;
         for chunk in buf.buffers.iter() {
@@ -181,9 +162,6 @@ impl File for TCP {
         let total = data.len();
         let mut sent = 0;
 
-        // smoltcp send_slice returns the number of bytes actually accepted
-        // into the tx ring (limited by ring space). Loop until the whole
-        // message is buffered, blocking on NET_CONDVAR when the ring fills.
         while sent < total {
             let action = NET_IFACE.exclusive_session(|net: &mut NetIface| {
                 let sock = net.sockets.get_mut::<tcp::Socket>(self.handle);
@@ -193,18 +171,20 @@ impl File for TCP {
                 if sock.can_send() {
                     let n = sock.send_slice(&data[sent..]).unwrap_or(0);
                     if n > 0 {
+                        if let Some(w) = net.wakers.get_mut(&self.handle) {
+                            w.last_ready = tcp_ready(sock);
+                        }
                         return WriteAction::Sent(n);
                     }
                 }
-                if self.is_nonblocking() && sent == 0 {
-                    return WriteAction::WouldBlock;
-                }
                 if self.is_nonblocking() {
-                    // Partial write already happened; return what we got
-                    // instead of blocking. Matches POSIX SO_NONBLOCK semantics.
-                    return WriteAction::Done;
+                    return if sent == 0 {
+                        WriteAction::WouldBlock
+                    } else {
+                        WriteAction::Done
+                    };
                 }
-                WriteAction::Block(NET_CONDVAR.wait_no_sched())
+                WriteAction::Block(self.condvar.wait_no_sched())
             });
             match action {
                 WriteAction::Sent(n) => {
@@ -213,7 +193,7 @@ impl File for TCP {
                 }
                 WriteAction::Block(ptr) => schedule(ptr),
                 WriteAction::Done => break,
-                WriteAction::WouldBlock => return usize::MAX, // sentinel for EAGAIN
+                WriteAction::WouldBlock => return usize::MAX,
             }
         }
         sent
@@ -236,20 +216,12 @@ enum WriteAction {
 
 impl Drop for TCP {
     fn drop(&mut self) {
-        // Graceful FIN. smoltcp will complete the four-way handshake on
-        // subsequent poll() calls (which the IRQ handler / timer tick keep
-        // running) without our process needing to stick around.
         NET_IFACE.exclusive_session(|net: &mut NetIface| {
             let sock = net.sockets.get_mut::<tcp::Socket>(self.handle);
             sock.close();
         });
         poll_now();
-        // Free the socket entry. smoltcp drops any remaining buffers; if
-        // the peer sends data after this it just won't have anywhere to go
-        // (their ACK will surface as a RST, which is fine).
         remove_socket(self.handle);
-        // Suppress unused-field warnings on lport/rport without keeping
-        // their names alive elsewhere.
         let _ = (self.lport, self.rport);
     }
 }

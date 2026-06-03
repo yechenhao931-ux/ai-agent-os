@@ -11,28 +11,27 @@ use crate::sync::Condvar;
 use self::iface::poll_now;
 
 lazy_static! {
-    /// Broadcast condvar: every state change in the smoltcp Interface
-    /// signals it; every task waiting on a socket sleeps on it.
-    /// Coarse-grained on purpose -- per-socket wait queues are a future
-    /// refinement once we measure real fan-out hurting us.
+    /// Multi-fd poll() waiters sleep here. Per-socket condvars (lives in
+    /// `iface::NET_IFACE.wakers`) handle targeted read/write/accept
+    /// wakeups; this global is broadcast on any state change so a
+    /// sys_poll over an arbitrary set of fds can re-check them.
     pub static ref NET_CONDVAR: Condvar = Condvar::new();
 }
 
-/// External IRQ entrypoint: ack the device, run smoltcp once (which will
-/// drain the rx ring via `phy::Device::receive` and push any pending tx),
-/// then broadcast in case anyone is blocked waiting for socket state to
-/// advance.
+/// External IRQ entrypoint: ack the device, run smoltcp once (which drains
+/// the rx ring via `phy::Device::receive`, pushes pending tx, and fires
+/// per-socket condvars whose readiness rose), then broadcast on the
+/// poll-only global if any socket state changed.
 pub fn handle_net_irq() {
     NET_DEVICE.ack_interrupt();
-    let changed = poll_now();
-    if changed {
+    if poll_now() {
         NET_CONDVAR.signal_all();
     }
 }
 
-/// Periodic tick driven by the supervisor timer trap. smoltcp needs to be
-/// poked even when nothing is happening on the wire so its retransmit /
-/// keepalive / TIME_WAIT timers actually fire.
+/// Periodic tick driven by the supervisor timer trap. Needed so smoltcp's
+/// retransmit / keepalive / TIME_WAIT timers actually fire even on an
+/// otherwise-idle connection.
 pub fn net_tick() {
     if poll_now() {
         NET_CONDVAR.signal_all();

@@ -87,11 +87,8 @@ pub fn sys_set_nonblocking(fd: usize, on: bool) -> isize {
     syscall(SYSCALL_SET_NONBLOCKING, [fd, on as usize, 0])
 }
 
-pub fn sys_poll(fd: usize, events: u32, timeout_ms: i32) -> isize {
-    syscall(
-        SYSCALL_POLL,
-        [fd, events as usize, timeout_ms as usize],
-    )
+pub fn sys_poll(fds_ptr: usize, n: usize, timeout_ms: i32) -> isize {
+    syscall(SYSCALL_POLL, [fds_ptr, n, timeout_ms as usize])
 }
 
 pub fn sys_open(path: &str, flags: u32) -> isize {
