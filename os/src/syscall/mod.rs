@@ -3,6 +3,8 @@ const SYSCALL_CONNECT: usize = 29;
 const SYSCALL_LISTEN: usize = 30;
 const SYSCALL_ACCEPT: usize = 31;
 const SYSCALL_CONNECT_TCP: usize = 32;
+const SYSCALL_SET_NONBLOCKING: usize = 33;
+const SYSCALL_POLL: usize = 34;
 const SYSCALL_CHDIR: usize = 49;
 const SYSCALL_OPEN: usize = 56;
 const SYSCALL_MKDIR: usize = 83;
@@ -64,6 +66,8 @@ pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
         SYSCALL_LISTEN => sys_listen(args[0] as _),
         SYSCALL_ACCEPT => sys_accept(args[0] as _),
         SYSCALL_CONNECT_TCP => sys_connect_tcp(args[0] as _, args[1] as _, args[2] as _),
+        SYSCALL_SET_NONBLOCKING => sys_set_nonblocking(args[0], args[1] != 0),
+        SYSCALL_POLL => sys_poll(args[0], args[1] as u32, args[2] as isize),
         SYSCALL_OPEN => sys_open(args[0] as *const u8, args[1] as u32),
         SYSCALL_CHDIR => sys_chdir(args[0] as *const u8),
         SYSCALL_MKDIR => sys_mkdir(args[0] as *const u8),

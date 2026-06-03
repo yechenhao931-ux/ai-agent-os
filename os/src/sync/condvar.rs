@@ -31,6 +31,15 @@ impl Condvar {
         }
     }
 
+    /// Wake every task currently waiting on this condvar.
+    pub fn signal_all(&self) {
+        let drained: VecDeque<Arc<TaskControlBlock>> =
+            self.inner.exclusive_session(|inner| core::mem::take(&mut inner.wait_queue));
+        for task in drained {
+            wakeup_task(task);
+        }
+    }
+
     /*
     pub fn wait(&self) {
         let mut inner = self.inner.exclusive_access();

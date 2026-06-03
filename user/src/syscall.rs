@@ -3,6 +3,8 @@ const SYSCALL_CONNECT: usize = 29;
 const SYSCALL_LISTEN: usize = 30;
 const SYSCALL_ACCEPT: usize = 31;
 const SYSCALL_CONNECT_TCP: usize = 32;
+const SYSCALL_SET_NONBLOCKING: usize = 33;
+const SYSCALL_POLL: usize = 34;
 const SYSCALL_CHDIR: usize = 49;
 const SYSCALL_OPEN: usize = 56;
 const SYSCALL_MKDIR: usize = 83;
@@ -79,6 +81,17 @@ pub fn sys_listen(sport: u16) -> isize {
 
 pub fn sys_accept(socket_fd: usize) -> isize {
     syscall(SYSCALL_ACCEPT, [socket_fd, 0, 0])
+}
+
+pub fn sys_set_nonblocking(fd: usize, on: bool) -> isize {
+    syscall(SYSCALL_SET_NONBLOCKING, [fd, on as usize, 0])
+}
+
+pub fn sys_poll(fd: usize, events: u32, timeout_ms: i32) -> isize {
+    syscall(
+        SYSCALL_POLL,
+        [fd, events as usize, timeout_ms as usize],
+    )
 }
 
 pub fn sys_open(path: &str, flags: u32) -> isize {

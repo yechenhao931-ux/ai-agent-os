@@ -99,6 +99,10 @@ pub fn trap_handler() -> ! {
         Trap::Interrupt(Interrupt::SupervisorTimer) => {
             set_next_trigger();
             check_timer();
+            // Drive smoltcp's internal timers (RTO, keepalive, TIME_WAIT).
+            // Without this, even an idle connection that needs a
+            // retransmission would sit indefinitely.
+            crate::net::net_tick();
             suspend_current_and_run_next();
         }
         Trap::Interrupt(Interrupt::SupervisorExternal) => {
@@ -158,6 +162,7 @@ pub fn trap_from_kernel(_trap_cx: &TrapContext) {
         Trap::Interrupt(Interrupt::SupervisorTimer) => {
             set_next_trigger();
             check_timer();
+            crate::net::net_tick();
             // do not schedule now
         }
         _ => {

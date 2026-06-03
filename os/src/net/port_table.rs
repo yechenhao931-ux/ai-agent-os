@@ -1,113 +1,106 @@
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use lazy_static::lazy_static;
-use lose_net_stack::packets::tcp::TCPPacket;
+use smoltcp::iface::SocketHandle;
+use smoltcp::socket::tcp;
+use smoltcp::wire::IpListenEndpoint;
 
 use crate::fs::File;
-use crate::sync::UPIntrFreeCell;
-use crate::task::TaskControlBlock;
+use crate::sync::{Condvar, UPIntrFreeCell};
+use crate::task::TaskContext;
 
-use super::tcp::TCP;
+use super::iface::{
+    NET_IFACE, NetIface, add_tcp_socket, poll_now, remove_socket, with_tcp_socket,
+};
 
-pub struct Port {
+/// A registered TCP listen slot. Holds the smoltcp socket that's currently
+/// in the Listen state on `port`. When an inbound SYN turns this socket
+/// into Established (which the iface poll() does for us), sys_accept
+/// promotes the handle into a per-fd TCP and replaces this entry with a
+/// freshly-allocated listening socket so the next accept can match.
+pub struct ListenEntry {
     pub port: u16,
-    pub receivable: bool,
-    pub schedule: Option<Arc<TaskControlBlock>>,
+    pub handle: SocketHandle,
 }
 
 lazy_static! {
-    static ref LISTEN_TABLE: UPIntrFreeCell<Vec<Option<Port>>> =
+    static ref LISTEN_TABLE: UPIntrFreeCell<Vec<Option<ListenEntry>>> =
         unsafe { UPIntrFreeCell::new(Vec::new()) };
 }
 
+fn make_listening_handle(port: u16) -> Option<SocketHandle> {
+    let handle = add_tcp_socket();
+    let ok = with_tcp_socket(handle, |sock| {
+        sock.listen(IpListenEndpoint { addr: None, port }).is_ok()
+    });
+    if ok {
+        // Process the listen state immediately so the iface knows to
+        // expect SYNs on this port.
+        poll_now();
+        Some(handle)
+    } else {
+        remove_socket(handle);
+        None
+    }
+}
+
 pub fn listen(port: u16) -> Option<usize> {
-    let mut listen_table = LISTEN_TABLE.exclusive_access();
-    let mut index = usize::MAX;
-    for i in 0..listen_table.len() {
-        if listen_table[i].is_none() {
-            index = i;
-            break;
+    let handle = make_listening_handle(port)?;
+    let entry = ListenEntry { port, handle };
+    let mut table = LISTEN_TABLE.exclusive_access();
+    for (i, slot) in table.iter_mut().enumerate() {
+        if slot.is_none() {
+            *slot = Some(entry);
+            return Some(i);
         }
     }
-
-    let listen_port = Port {
-        port,
-        receivable: false,
-        schedule: None,
-    };
-
-    if index == usize::MAX {
-        listen_table.push(Some(listen_port));
-        Some(listen_table.len() - 1)
-    } else {
-        listen_table[index] = Some(listen_port);
-        Some(index)
-    }
+    table.push(Some(entry));
+    Some(table.len() - 1)
 }
 
-// can accept request
-pub fn accept(listen_index: usize, task: Arc<TaskControlBlock>) {
-    let mut listen_table = LISTEN_TABLE.exclusive_access();
-    assert!(listen_index < listen_table.len());
-    let listen_port = listen_table[listen_index].as_mut();
-    assert!(listen_port.is_some());
-    let listen_port = listen_port.unwrap();
-    listen_port.receivable = true;
-    listen_port.schedule = Some(task);
-}
-
-pub fn port_acceptable(listen_index: usize) -> bool {
-    let mut listen_table = LISTEN_TABLE.exclusive_access();
-    assert!(listen_index < listen_table.len());
-
-    let listen_port = listen_table[listen_index].as_mut();
-    listen_port.map_or(false, |x| x.receivable)
-}
-
-// check whether it can accept request
-pub fn check_accept(port: u16, tcp_packet: &TCPPacket) -> Option<()> {
-    LISTEN_TABLE.exclusive_session(|listen_table| {
-        let mut listen_ports: Vec<&mut Option<Port>> = listen_table
-            .iter_mut()
-            .filter(|x| match x {
-                Some(t) => t.port == port && t.receivable == true,
-                None => false,
-            })
-            .collect();
-        if listen_ports.len() == 0 {
-            None
+/// Atomically check accept state and queue self on `condvar` if still
+/// pending. Returns the task context pointer to hand to `schedule()`, or
+/// `None` if the socket is already established (caller should fall
+/// through and promote).
+pub fn accept_or_register(listen_index: usize, condvar: &Condvar) -> Option<*mut TaskContext> {
+    // Hold the LISTEN_TABLE lock across the smoltcp state read AND the
+    // condvar enqueue. handle_net_irq -> poll() will run under
+    // NET_IFACE's lock, not LISTEN_TABLE's, so the two are independent --
+    // but UPIntrFreeCell masks interrupts during any access, so an IRQ
+    // trying to flip state can't slip between our check and our queueing.
+    LISTEN_TABLE.exclusive_session(|table| {
+        let entry = table.get(listen_index)?.as_ref()?;
+        let still_listening = with_tcp_socket(entry.handle, |sock| {
+            matches!(sock.state(), tcp::State::Listen)
+        });
+        if still_listening {
+            Some(condvar.wait_no_sched())
         } else {
-            let listen_port = listen_ports[0].as_mut().unwrap();
-            let task = listen_port.schedule.clone().unwrap();
-            // wakeup_task(Arc::clone(&listen_port.schedule.clone().unwrap()));
-            listen_port.schedule = None;
-            listen_port.receivable = false;
-
-            accept_connection(port, tcp_packet, task);
-            Some(())
+            None
         }
     })
 }
 
-pub fn accept_connection(_port: u16, tcp_packet: &TCPPacket, task: Arc<TaskControlBlock>) {
-    let process = task.process.upgrade().unwrap();
-    let mut inner = process.inner_exclusive_access();
-    let fd = inner.alloc_fd();
-
-    let tcp_socket = TCP::new(
-        tcp_packet.source_ip,
-        tcp_packet.dest_port,
-        tcp_packet.source_port,
-        tcp_packet.seq,
-        tcp_packet.ack,
-    );
-
-    inner.fd_table[fd] = Some(Arc::new(tcp_socket));
-
-    let cx = task.inner_exclusive_access().get_trap_cx();
-    cx.x[10] = fd;
+/// Promote the listening socket into an established connection: return
+/// its current handle (the new client) and install a fresh Listen socket
+/// in its slot so subsequent accepts on the same port can match. Returns
+/// the (client_handle, lport) pair, or None if the listen entry vanished.
+pub fn promote(listen_index: usize) -> Option<(SocketHandle, u16)> {
+    let port = LISTEN_TABLE
+        .exclusive_access()
+        .get(listen_index)
+        .and_then(|e| e.as_ref())
+        .map(|e| e.port)?;
+    let new_handle = make_listening_handle(port)?;
+    LISTEN_TABLE.exclusive_session(|table| {
+        let entry = table.get_mut(listen_index)?.as_mut()?;
+        let old = entry.handle;
+        entry.handle = new_handle;
+        Some((old, port))
+    })
 }
 
-// store in the fd_table, delete the listen table when close the application.
+/// Owned listen handle the user gets back from sys_listen. Drop tears
+/// down the entry (and the underlying smoltcp socket).
 pub struct PortFd(usize);
 
 impl PortFd {
@@ -118,7 +111,17 @@ impl PortFd {
 
 impl Drop for PortFd {
     fn drop(&mut self) {
-        LISTEN_TABLE.exclusive_access()[self.0] = None
+        let entry = LISTEN_TABLE
+            .exclusive_session(|table| table.get_mut(self.0).and_then(|s| s.take()));
+        if let Some(e) = entry {
+            // Best-effort abort: smoltcp will RST any half-open peer.
+            NET_IFACE.exclusive_session(|net: &mut NetIface| {
+                let sock = net.sockets.get_mut::<tcp::Socket>(e.handle);
+                sock.abort();
+            });
+            poll_now();
+            remove_socket(e.handle);
+        }
     }
 }
 
@@ -126,16 +129,14 @@ impl File for PortFd {
     fn readable(&self) -> bool {
         false
     }
-
     fn writable(&self) -> bool {
         false
     }
-
     fn read(&self, _buf: crate::mm::UserBuffer) -> usize {
         0
     }
-
     fn write(&self, _buf: crate::mm::UserBuffer) -> usize {
         0
     }
 }
+

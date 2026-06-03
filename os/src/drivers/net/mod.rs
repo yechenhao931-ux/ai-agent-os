@@ -1,6 +1,6 @@
 use core::any::Any;
 
-use crate::drivers::virtio::VirtioHal;
+use crate::drivers::bus::virtio::VirtioHal;
 use crate::sync::UPIntrFreeCell;
 use alloc::sync::Arc;
 use lazy_static::*;
@@ -14,9 +14,15 @@ lazy_static! {
 
 pub trait NetDevice: Send + Sync + Any {
     fn transmit(&self, data: &[u8]);
-    fn receive(&self, data: &mut [u8]) -> usize;
-    /// Non-blocking check: is there a packet ready to be received?
+    /// Non-blocking receive. Returns `Some(n)` if a packet was pulled out of
+    /// the rx ring, `None` if no packet is currently ready. After this call
+    /// the driver has re-posted a fresh rx descriptor when `Some` was
+    /// returned, so subsequent calls keep working.
+    fn try_receive(&self, buf: &mut [u8]) -> Option<usize>;
     fn can_recv(&self) -> bool;
+    /// Acknowledge a pending device-side interrupt. Returns true if there
+    /// was actually an interrupt to ack.
+    fn ack_interrupt(&self) -> bool;
 }
 
 pub struct VirtIONetWrapper(UPIntrFreeCell<VirtIONet<'static, VirtioHal>>);
@@ -29,26 +35,32 @@ impl NetDevice for VirtIONetWrapper {
             .expect("can't send data")
     }
 
-    fn receive(&self, data: &mut [u8]) -> usize {
-        // NOTE: VirtIONet::recv() spin-blocks until a packet arrives. Only
-        // call this after can_recv() returns true if you need non-blocking
-        // semantics.
+    fn try_receive(&self, buf: &mut [u8]) -> Option<usize> {
         self.0
             .exclusive_access()
-            .recv(data)
-            .expect("can't receive data")
+            .try_recv(buf)
+            .expect("virtio-net try_recv failed")
     }
 
     fn can_recv(&self) -> bool {
         self.0.exclusive_access().can_recv()
+    }
+
+    fn ack_interrupt(&self) -> bool {
+        self.0.exclusive_access().ack_interrupt()
     }
 }
 
 impl VirtIONetWrapper {
     pub fn new() -> Self {
         unsafe {
-            let virtio = VirtIONet::<VirtioHal>::new(&mut *(VIRTIO8 as *mut VirtIOHeader))
+            let mut virtio = VirtIONet::<VirtioHal>::new(&mut *(VIRTIO8 as *mut VirtIOHeader))
                 .expect("can't create net device by virtio");
+            // Prime the rx ring so the device actually has a buffer to DMA
+            // into when the first packet arrives. Without this, no IRQ ever
+            // fires because the device sees no available descriptor.
+            let mut scratch = [0u8; 1];
+            let _ = virtio.try_recv(&mut scratch);
             VirtIONetWrapper(UPIntrFreeCell::new(virtio))
         }
     }
