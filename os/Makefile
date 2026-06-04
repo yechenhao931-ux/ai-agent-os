@@ -84,10 +84,13 @@ QEMU_ARGS := -machine virt \
 			 -device virtio-keyboard-device \
 			 -device virtio-mouse-device \
 			 -device virtio-net-device,netdev=net0 \
-			 -netdev user,id=net0,hostfwd=udp::6200-:2000,hostfwd=tcp::6201-:80
+			 -netdev user,id=net0,hostfwd=udp::6200-:2000,hostfwd=tcp::6201-:80 \
+			 -chardev pty,id=virtcon0 \
+			 -device virtio-serial-device \
+			 -device virtconsole,chardev=virtcon0
 
 fdt:
-	@qemu-system-riscv64 -M 128m -machine virt,dumpdtb=virt.out
+	@qemu-system-riscv64 $(QEMU_ARGS) -machine virt,dumpdtb=virt.out
 	fdtdump virt.out
 
 QEMU_NAME := qemu-system-riscv64

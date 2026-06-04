@@ -19,7 +19,7 @@ pub const VIRTGPU_XRES: u32 = 1280;
 pub const VIRTGPU_YRES: u32 = 800;
 
 use crate::drivers::block::BLOCK_DEVICE;
-use crate::drivers::chardev::{CharDevice, UART};
+use crate::drivers::chardev::{CharDevice, UART, UART2};
 use crate::drivers::plic::{IntrTargetPriority, PLIC};
 use crate::drivers::{KEYBOARD_DEVICE, MOUSE_DEVICE};
 
@@ -31,8 +31,8 @@ pub fn device_init() {
     let machine = IntrTargetPriority::Machine;
     plic.set_threshold(hart_id, supervisor, 0);
     plic.set_threshold(hart_id, machine, 1);
-    //irq nums: 4 virtio-net, 5 keyboard, 6 mouse, 8 block, 10 uart
-    for intr_src_id in [4usize, 5, 6, 8, 10] {
+    //irq nums: 3 virtio-console, 4 virtio-net, 5 keyboard, 6 mouse, 8 block, 10 uart
+    for intr_src_id in [3usize, 4, 5, 6, 8, 10] {
         plic.enable(hart_id, supervisor, intr_src_id);
         plic.set_priority(intr_src_id, 1);
     }
@@ -45,6 +45,7 @@ pub fn irq_handler() {
     let mut plic = unsafe { PLIC::new(VIRT_PLIC) };
     let intr_src_id = plic.claim(0, IntrTargetPriority::Supervisor);
     match intr_src_id {
+        3 => UART2.handle_irq(),
         4 => crate::net::handle_net_irq(),
         5 => KEYBOARD_DEVICE.handle_irq(),
         6 => MOUSE_DEVICE.handle_irq(),

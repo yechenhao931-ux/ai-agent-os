@@ -3,7 +3,7 @@ use super::id::RecycleAllocator;
 use super::manager::insert_into_pid2process;
 use super::{PidHandle, pid_alloc};
 use super::{SignalFlags, add_task};
-use crate::fs::{File, ROOT_INODE, Stdin, Stdout};
+use crate::fs::{File, ROOT_INODE, Stdin, Stdin2, Stdout, Stdout2};
 use crate::mm::{KERNEL_SPACE, MemorySet, VirtAddr, translated_refmut};
 use easy_fs::Inode;
 use crate::sync::{Condvar, Mutex, Semaphore, UPIntrFreeCell, UPIntrRefMut};
@@ -179,6 +179,20 @@ impl ProcessControlBlock {
         insert_into_pid2process(process.getpid(), Arc::clone(&process));
         // add main thread to scheduler
         add_task(task);
+        process
+    }
+
+    /// Same as `new`, but bind fd 0/1/2 to the second console (virtio-console)
+    /// so the spawned process talks on UART2 instead of UART. The fd_table is
+    /// swapped after construction and before the scheduler ever picks the task
+    /// up, so the race window is closed (init runs before run_tasks).
+    pub fn new_console2(elf_data: &[u8]) -> Arc<Self> {
+        let process = Self::new(elf_data);
+        let mut inner = process.inner_exclusive_access();
+        inner.fd_table[0] = Some(Arc::new(Stdin2));
+        inner.fd_table[1] = Some(Arc::new(Stdout2));
+        inner.fd_table[2] = Some(Arc::new(Stdout2));
+        drop(inner);
         process
     }
 

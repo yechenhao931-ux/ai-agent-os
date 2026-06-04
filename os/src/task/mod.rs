@@ -159,10 +159,24 @@ lazy_static! {
         let v = inode.read_all();
         ProcessControlBlock::new(v.as_slice())
     };
+    /// Second-console shell. Skips the initproc wrapper: we directly load
+    /// user_shell with fd 0/1/2 bound to UART2. Orphaned children on this
+    /// branch still get reparented to INITPROC (see exit_current_and_run_next).
+    /// user_shell lives at the FS root, not under /bin (which only holds the
+    /// builtins ls/mkdir/echo/initproc).
+    pub static ref INITPROC2: Arc<ProcessControlBlock> = {
+        let inode = open_file(&ROOT_INODE, "user_shell", OpenFlags::RDONLY).unwrap();
+        let v = inode.read_all();
+        ProcessControlBlock::new_console2(v.as_slice())
+    };
 }
 
 pub fn add_initproc() {
     let _initproc = INITPROC.clone();
+}
+
+pub fn add_initproc2() {
+    let _initproc2 = INITPROC2.clone();
 }
 
 pub fn check_signals_of_current() -> Option<(i32, &'static str)> {

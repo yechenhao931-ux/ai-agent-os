@@ -31,7 +31,7 @@ mod timer;
 mod trap;
 
 use crate::drivers::chardev::CharDevice;
-use crate::drivers::chardev::UART;
+use crate::drivers::chardev::{UART, UART2};
 
 core::arch::global_asm!(include_str!("entry.asm"));
 
@@ -60,6 +60,7 @@ pub fn rust_main() -> ! {
     logging::init();
     mm::init();
     UART.init();
+    UART2.init();
     info!("システン");
     info!("KERN: init gpu");
     let _gpu = GPU_DEVICE.clone();
@@ -73,6 +74,7 @@ pub fn rust_main() -> ! {
     timer::set_next_trigger();
     board::device_init();
     task::add_initproc();
+    task::add_initproc2();
     *DEV_NON_BLOCKING_ACCESS.exclusive_access() = true;
     task::run_tasks();
     panic!("Unreachable in rust_main!");
